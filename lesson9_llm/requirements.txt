@@ -1,0 +1,2 @@
+numpy>=1.26
+tiktoken>=0.7
