@@ -672,6 +672,117 @@ b.<span class="t-fn">append</span>(<span class="t-num">3</span>)
 <span class="t-fn">check</span>(<span class="t-num">90</span>)  <span class="t-com"># → 'hit'</span></code></pre></div>
 <p>实测还会遇到更直接的报错（捕获模式放中间时）：</p>
 <div class="codeblock" data-lang="text"><div class="cb-head"><span class="cb-lang">输出</span><button class="cb-copy" type="button">复制</button></div><pre><code class="language-text">SyntaxError: name capture 'LIMIT' makes remaining patterns unreachable</code></pre></div>
+<p>根源只有一句话：<strong><code>case</code> 后面是模式（pattern），不是表达式</strong>。模式里没有"引用外部变量"这种语法，裸名字的唯一含义就是"绑定"。</p>
+<h4 id="六种模式一条-match-认全">六种模式，一条 <code>match</code> 认全<a class="hlink" href="#六种模式一条-match-认全" aria-label="链接">#</a></h4>
+<p>六种模式各来一个，<code>lesson1_match.py</code> 里的 <code>describe</code> 就是这段：</p>
+<div class="codeblock" data-lang="python"><div class="cb-head"><span class="cb-lang">Python</span><button class="cb-copy" type="button">复制</button></div><pre><code class="language-python"><span class="t-kw">def</span> <span class="t-fn">describe</span>(v):
+    <span class="t-kw">match</span> v:
+        <span class="t-kw">case</span> (<span class="t-num">0</span>, <span class="t-num">0</span>):                     <span class="t-com"># ① 字面量模式：逐元素 ==</span>
+            <span class="t-kw">return</span> <span class="t-str">"原点"</span>
+        <span class="t-kw">case</span> (x, <span class="t-num">0</span>):                     <span class="t-com"># ② 捕获 + 结构：x 绑第一个元素</span>
+            <span class="t-kw">return</span> <span class="t-str">f"x 轴上，x={x}"</span>
+        <span class="t-kw">case</span> [a, b, *rest]:              <span class="t-com"># ③ 序列模式 + 星号</span>
+            <span class="t-kw">return</span> <span class="t-str">f"序列 a={a} b={b} rest={rest}"</span>
+        <span class="t-kw">case</span> {<span class="t-str">"name"</span>: n}:                <span class="t-com"># ④ 映射模式</span>
+            <span class="t-kw">return</span> <span class="t-str">f"名字是 {n}"</span>
+        <span class="t-kw">case</span> <span class="t-fn">Point</span>(x=<span class="t-num">0</span>, y=y):            <span class="t-com"># ⑤ 类模式</span>
+            <span class="t-kw">return</span> <span class="t-str">f"y 轴上的点，y={y}"</span>
+        <span class="t-kw">case</span> code:                       <span class="t-com"># ⑥ 捕获模式：兜底 + 绑定</span>
+            <span class="t-kw">return</span> <span class="t-str">f"没认出来：{code!r}"</span></code></pre></div>
+<p>实测（<code>python lesson1_match.py</code>）：</p>
+<div class="codeblock" data-lang="text"><div class="cb-head"><span class="cb-lang">输出</span><button class="cb-copy" type="button">复制</button></div><pre><code class="language-text">(0, 0)                       → 原点
+(5, 0)                       → x 轴上，x=5
+(5, 6)                       → 序列 a=5 b=6 rest=[]
+[1, 2, 3]                    → 序列 a=1 b=2 rest=[3]
+{'name': 'Ada', 'age': 3}    → 名字是 Ada
+Point(x=0, y=7)              → y 轴上的点，y=7
+hello                        → 没认出来：'hello'
+42                           → 没认出来：42</code></pre></div>
+<p>八行输出里藏着六个必须知道的行为。</p>
+<p><strong>① 字面量模式用 <code>==</code>，不是 <code>is</code>。</strong> 于是 <code>(0, 0.0)</code> 命中 <code>case (0, 0)</code>，<code>True</code> 命中 <code>case 1</code>：</p>
+<div class="codeblock" data-lang="text"><div class="cb-head"><span class="cb-lang">输出</span><button class="cb-copy" type="button">复制</button></div><pre><code class="language-text">lit((0, 0.0))     → 原点           ← 0 == 0.0
+lit_scalar(True)  → 命中字面量 1    ← True == 1，bool 是 int 子类
+lit_scalar('1')   → 命中字符串 '1'</code></pre></div>
+<p>Kotlin 的 <code>1 -&gt;</code> 也是 <code>equals</code>，这点一致；但 <code>True == 1</code> 是 Python 独有的坑——匹配 int 之前先想清楚 bool 走哪支。</p>
+<p><strong>② <code>(x, 0)</code> 里的 <code>x</code> 是新绑定，不是拿外面同名变量比较。</strong> 想比较只能上守卫：</p>
+<div class="codeblock" data-lang="python"><div class="cb-head"><span class="cb-lang">Python</span><button class="cb-copy" type="button">复制</button></div><pre><code class="language-python">x = <span class="t-num">999</span>
+<span class="t-kw">match</span> (<span class="t-num">7</span>, <span class="t-num">0</span>):
+    <span class="t-kw">case</span> (x, <span class="t-num">0</span>):                  <span class="t-com"># x 被重绑成 7，和外面的 999 毫无关系</span>
+        <span class="t-biu">print</span>(x)                  <span class="t-com"># 7</span></code></pre></div>
+<div class="codeblock" data-lang="text"><div class="cb-head"><span class="cb-lang">输出</span><button class="cb-copy" type="button">复制</button></div><pre><code class="language-text">cap((7,0), 999)  → 命中 (x,0)，x 现在 = 7，外层原来是 999
+cap_wrong_way((7,0), 8) → 第一个元素是 7，不是 8</code></pre></div>
+<p>正确写法是 <code>case (got, 0) if got == expected:</code>。守护条件（<code>if</code>）是唯一能做"比较外部值"的地方，也是唯一能做范围判断的地方——<code>case x if 0 &lt;= x &lt; 60:</code>，因为 Python 没有 <code>in 0..59</code> 这种范围模式。</p>
+<p><strong>③ 序列模式只吃 <code>Sequence</code>，<code>str</code> / <code>bytes</code> / 迭代器都不算。</strong> 这对协议解析是好事：字符串不会被当成"字符序列"误拆。</p>
+<div class="codeblock" data-lang="text"><div class="cb-head"><span class="cb-lang">输出</span><button class="cb-copy" type="button">复制</button></div><pre><code class="language-text">seq([1, 2, 3, 4]) → a=1 b=2 其余=[3, 4]
+seq((1, 2, 3, 4)) → a=1 b=2 其余=[3, 4]   ← tuple 走同一套模式
+seq(range(3))     → a=0 b=1 其余=[2]
+seq_probe('ab')   → 不是序列模式能吃的类型: str
+seq_probe(iter([1,2])) → 不是序列模式能吃的类型: list_iterator</code></pre></div>
+<p>注意 <code>(0,0)</code> 和 <code>[0,0]</code> 是<strong>同一个模式</strong>：序列模式不区分 list 和 tuple，所以 <code>case (0, 0)</code> 也能命中 <code>[0, 0]</code>。Kotlin 里 <code>Pair</code> 和 <code>List</code> 是两个类型，这里不是。另外 <code>*rest</code> 只能出现一个，且绑出来的一定是 <code>list</code>（哪怕源是 tuple）。</p>
+<p><strong>④ 映射模式是子集匹配：多键无所谓，少键就不中。</strong></p>
+<div class="codeblock" data-lang="text"><div class="cb-head"><span class="cb-lang">输出</span><button class="cb-copy" type="button">复制</button></div><pre><code class="language-text">mp({'type':'ping','ts':1})       → 心跳（没取任何值）  ← 多余的键完全不管
+mp({'type':'move','x':1})        → 未知类型 move，剩余键 ['x']  ← 少了 y 就落到下一支
+mp({'type':'jump','h':9})        → 未知类型 jump，剩余键 ['h']
+mp({})                           → 空 dict            ← case {} 匹配任何 dict
+mp(SimpleNamespace(type='ping')) → 根本不是 mapping    ← 属性对象不算，必须 Mapping</code></pre></div>
+<p><code>case {}</code> 是"任意 dict"，<code>**rest</code> 抓剩下的键。这就是 <code>match</code> 啃 JSON 的全部本钱——Kotlin 里得写 <code>map["x"] as? Int ?: return</code>。</p>
+<p><strong>⑤ 类模式 = <code>isinstance</code> + <code>getattr</code>，不调 <code>__init__</code>，但属性访问的副作用照跑。</strong></p>
+<div class="codeblock" data-lang="text"><div class="cb-head"><span class="cb-lang">输出</span><button class="cb-copy" type="button">复制</button></div><pre><code class="language-text">cls_kw(Point(0,7))            → 在 y 轴上, y=7
+cls_pos(Point(0,7))           → 位置模式：y=7        ← dataclass 自动生成 __match_args__
+cls_pos_only(NoMatchArgs(0,7))→ TypeError: NoMatchArgs() accepts 0 positional sub-patterns (2 given)
+cls_missing_attr(Half())      → 是 Half，但缺属性 → 这个分支算匹配
+cls_type_only(True)           → bool 分支            ← isinstance，bool 是 int 子类
+类模式匹配 Counted → __post_init__ 调用次数 +1（构造时算的，match 一次都没调）
+cls_prop(HasProp(0))          → 命中 x==0   └ property getter 被调用 1 次</code></pre></div>
+<p>三件事：</p>
+<ul><li><strong>位置模式 <code>Point(0, y)</code> 需要 <code>__match_args__</code></strong>，没有就 <code>TypeError</code>——不是"不匹配"，是直接抛异常。<code>@dataclass</code> 自动生成，普通类得手写 <code>__match_args__ = ("x", "y")</code>。</li><li><strong>关键字模式 <code>Point(x=0)</code> 不需要 <code>__match_args__</code></strong>，走 <code>getattr</code>。属性不存在时 <code>AttributeError</code> 被吃掉，当作"不匹配"静默落到下一支——所以属性名写错不会报错，只会永远匹配不上。</li><li><strong>属性若是 <code>@property</code> 就真的执行。</strong> 喂给 <code>match</code> 的类最好是纯 dataclass，别在属性里做 IO 或加锁。</li></ul>
+<p><strong>⑥ 裸名字是兜底捕获，带点号的才是比较。</strong> 这就是开头 <code>LIMIT</code> 陷阱的正解：</p>
+<div class="codeblock" data-lang="text"><div class="cb-head"><span class="cb-lang">输出</span><button class="cb-copy" type="button">复制</button></div><pre><code class="language-text">bare(5)      → 裸 LIMIT → 捕获模式，v=5 被绑上了
+bare(90)     → 裸 LIMIT → 捕获模式，v=90 被绑上了
+dotted(90)   → 点号 LIMIT → 值模式，真的在比较 90
+dotted(5)    → 不匹配
+dotted(Color.RED) → 枚举成员也是值模式</code></pre></div>
+<p><code>case ns.LIMIT</code> / <code>case Color.RED</code> 叫<strong>值模式</strong>：先求值再 <code>==</code>。所以"和常量比较"要么写 <code>case 模块.常量</code>，要么直接用枚举——这也是 Python 里 <code>Enum</code> 比 <code>Int</code> 常量好使的一个具体理由。另外 <code>case _:</code> 和 <code>case code:</code> 的唯一区别是 <code>_</code> 不绑定变量（通配模式），想留证据就用名字。</p>
+<p>补充一个容易被括号骗到的：<strong><code>case (x):</code> 不是单元素元组模式</strong>，括号只是括号，它等价于 <code>case x:</code>，捕获一切。要单元素必须写 <code>(x,)</code> 或 <code>[x]</code>：</p>
+<div class="codeblock" data-lang="text"><div class="cb-head"><span class="cb-lang">输出</span><button class="cb-copy" type="button">复制</button></div><pre><code class="language-text">f(42)    → capture everything -&gt; 42
+g((9,))  → single -&gt; 9
+g(9)     → no</code></pre></div>
+<h4 id="match-真正赢的地方消息路由"><code>match</code> 真正赢的地方：消息路由<a class="hlink" href="#match-真正赢的地方消息路由" aria-label="链接">#</a></h4>
+<p>它不替代 <code>when</code>，它替代"一长串 <code>isinstance</code> + <code>.get()</code> + 类型转换"。消息分派是主场：</p>
+<div class="codeblock" data-lang="python"><div class="cb-head"><span class="cb-lang">Python</span><button class="cb-copy" type="button">复制</button></div><pre><code class="language-python"><span class="t-kw">def</span> <span class="t-fn">dispatch</span>(raw: <span class="t-biu">dict</span>) -&gt; <span class="t-biu">str</span>:
+    <span class="t-kw">match</span> raw:
+        <span class="t-kw">case</span> {<span class="t-str">"kind"</span>: <span class="t-str">"text"</span>, <span class="t-str">"text"</span>: <span class="t-biu">str</span>() <span class="t-kw">as</span> t} <span class="t-kw">if</span> t.<span class="t-fn">strip</span>():
+            <span class="t-kw">return</span> <span class="t-str">f"渲染文本：{t.strip()[:20]}"</span>
+        <span class="t-kw">case</span> {<span class="t-str">"kind"</span>: <span class="t-str">"text"</span>}:
+            <span class="t-kw">return</span> <span class="t-str">"空/空白消息，丢弃"</span>
+        <span class="t-kw">case</span> {<span class="t-str">"kind"</span>: <span class="t-str">"image"</span>, <span class="t-str">"w"</span>: <span class="t-biu">int</span>(w), <span class="t-str">"h"</span>: <span class="t-biu">int</span>(h)} <span class="t-kw">if</span> w * h &gt; <span class="t-num">4_000_000</span>:
+            <span class="t-kw">return</span> <span class="t-str">f"图片过大 {w}x{h}，拒绝"</span>
+        <span class="t-kw">case</span> {<span class="t-str">"kind"</span>: <span class="t-str">"image"</span>, <span class="t-str">"url"</span>: <span class="t-biu">str</span>() <span class="t-kw">as</span> u}:
+            <span class="t-kw">return</span> <span class="t-str">f"下载图片 {u}"</span>
+        <span class="t-kw">case</span> {<span class="t-str">"kind"</span>: kind, **rest}:
+            <span class="t-kw">return</span> <span class="t-str">f"未知 kind={kind}，payload={rest}"</span>
+        <span class="t-kw">case</span> _:
+            <span class="t-kw">return</span> <span class="t-str">"不是 dict，协议错误"</span></code></pre></div>
+<div class="codeblock" data-lang="text"><div class="cb-head"><span class="cb-lang">输出</span><button class="cb-copy" type="button">复制</button></div><pre><code class="language-text">{'kind': 'text', 'text': '  hello  '}       → 渲染文本：hello
+{'kind': 'text', 'text': '   '}             → 空/空白消息，丢弃
+{'kind': 'image', 'w': 8000, 'h': 6000}     → 图片过大 8000x6000，拒绝
+{'kind': 'image', 'url': 'https://x/a.png'} → 下载图片 https://x/a.png
+{'kind': 'voice', 'dur': 3}                 → 未知 kind=voice，payload={'dur': 3}
+not a dict                                  → 不是 dict，协议错误</code></pre></div>
+<p>同样逻辑用 <code>if/elif</code> 写要 6 个 <code>isinstance</code>、十几个 <code>.get</code>、两处 <code>str</code> 校验，而且<strong>校验和取值是分开的两步</strong>；<code>match</code> 把"形状对不对"和"把值取出来"合成一件事，取出来的值天然是校验过的类型。</p>
+<p>但顺序会咬人：<code>{"kind": "text"}</code> 只检查键存在，一旦放到第一支前面，第一支永远进不去。<strong>自上而下短路和 <code>when</code> 一样，区别是模式匹配的范围更宽，宽模式容易吃掉后面的分支——具体的写前面。</strong></p>
+<h4 id="性能别为了快用它">性能：别为了快用它<a class="hlink" href="#性能别为了快用它" aria-label="链接">#</a></h4>
+<p>六个字符串分支，20 万次、三轮取最小值：</p>
+<div class="codeblock" data-lang="text"><div class="cb-head"><span class="cb-lang">输出</span><button class="cb-copy" type="button">复制</button></div><pre><code class="language-text">match      命中第 4 分支 0.073 µs/次 (x1.15)   未命中 0.080 µs/次 (x1.26)
+if/elif    命中第 4 分支 0.063 µs/次 (x1.00)   未命中 0.071 µs/次 (x1.12)
+dict.get   命中第 4 分支 0.052 µs/次 (x0.83)   未命中 0.051 µs/次 (x0.80)</code></pre></div>
+<p><code>match</code> 和 <code>if/elif</code> 打平（略慢 5~15%，多的是模式匹配框架的开销），纯查表快 20%。它省的是行数，不是 CPU。<strong>单纯分派用 dict，需要结构解构才上 match。</strong></p>
+<h4 id="编译期就挡得住的五类错误">编译期就挡得住的五类错误<a class="hlink" href="#编译期就挡得住的五类错误" aria-label="链接">#</a></h4>
+<p>模式的合法性检查在<strong>编译期</strong>（<code>compile()</code> 阶段；<code>ast.parse</code> 拦不住，所以拿 ast 做检查会漏），报错信息相当直接（<code>lesson1_match_syntax.py</code> 逐条复现）：</p>
+<div class="table-wrap"><table><thead><tr><th style="text-align:left">错误写法</th><th style="text-align:left">报错</th></tr></thead><tbody><tr><td style="text-align:left"><code>case x:</code> 后面还有分支</td><td style="text-align:left"><code>name capture 'x' makes remaining patterns unreachable</code></td></tr><tr><td style="text-align:left"><code>case [x, x]:</code></td><td style="text-align:left"><code>multiple assignments to name 'x' in pattern</code></td></tr><tr><td style="text-align:left"><code>case {"a": 1, "a": 2}:</code></td><td style="text-align:left"><code>mapping pattern checks duplicate key ('a')</code></td></tr><tr><td style="text-align:left"><code>case [*a, *b]:</code></td><td style="text-align:left"><code>multiple starred names in sequence pattern</code></td></tr><tr><td style="text-align:left"><code>case [x] | [x, y]:</code></td><td style="text-align:left"><code>alternative patterns bind different names</code></td></tr></tbody></table></div>
+<p>后四条的本质是同一件事：<strong>一个名字在同一模式里被绑两次，或者两条备选路径绑了不同的名字集合</strong>。编译器能挡这些，但挡不住"模式写太宽把后面吃掉"——那得靠你自己按"具体→宽泛"排。</p>
+<p>顺带一个能直接用在工作里的结论：如果你写 lint 想拦这类错误，<code>ast.parse</code> 一条都拦不到（<code>lesson1_match_syntax.py</code> 里 10 条用例 ast 全过），必须走 <code>compile()</code>。语法树只管形状，模式语义在编译器里。</p>
+<h4 id="和-when-的逐项对照">和 <code>when</code> 的逐项对照<a class="hlink" href="#和-when-的逐项对照" aria-label="链接">#</a></h4>
 <div class="table-wrap"><table><thead><tr><th style="text-align:left">能力</th><th style="text-align:left">Kotlin <code>when</code></th><th style="text-align:left">Python <code>match</code></th></tr></thead><tbody><tr><td style="text-align:left">字面值相等</td><td style="text-align:left"><code>1 -&gt; ...</code></td><td style="text-align:left"><code>case 1:</code> ✓</td></tr><tr><td style="text-align:left">与常量/变量比较</td><td style="text-align:left"><code>LIMIT -&gt; ...</code></td><td style="text-align:left">✗ 退化为捕获模式</td></tr><tr><td style="text-align:left">范围匹配</td><td style="text-align:left"><code>in 0..59 -&gt; ...</code></td><td style="text-align:left">✗ 无范围模式</td></tr><tr><td style="text-align:left">类型判断 + 智能转换</td><td style="text-align:left"><code>is Foo -&gt; ...</code></td><td style="text-align:left"><code>case Foo():</code> 无智能转换</td></tr><tr><td style="text-align:left">多值合并</td><td style="text-align:left"><code>1, 2 -&gt; ...</code></td><td style="text-align:left"><code>case 1 | 2:</code> ✓</td></tr><tr><td style="text-align:left">条件守卫</td><td style="text-align:left">分支外 <code>if</code></td><td style="text-align:left"><code>case x if cond:</code>（唯一能做条件的方式）</td></tr><tr><td style="text-align:left">结构解构</td><td style="text-align:left"><code>val (a, b) =</code></td><td style="text-align:left">序列/映射模式，比 Kotlin 强</td></tr><tr><td style="text-align:left">穷尽性检查</td><td style="text-align:left">编译器强制</td><td style="text-align:left">无</td></tr></tbody></table></div>
 <blockquote><p><strong>结论：顺序判断和范围判断用 <code>if/elif</code>；<code>match</code> 的正确用途是结构化数据（JSON、AST、命令解析），不是替代 <code>when</code>。</strong></p></blockquote>
 <h3 id="14-四个容器与切片">1.4 四个容器与切片<a class="hlink" href="#14-四个容器与切片" aria-label="链接">#</a></h3>

@@ -277,6 +277,196 @@ check(90)  # → 'hit'
 SyntaxError: name capture 'LIMIT' makes remaining patterns unreachable
 ```
 
+根源只有一句话：**`case` 后面是模式（pattern），不是表达式**。模式里没有"引用外部变量"这种语法，裸名字的唯一含义就是"绑定"。
+
+#### 六种模式，一条 `match` 认全
+
+六种模式各来一个，`lesson1_match.py` 里的 `describe` 就是这段：
+
+```python
+def describe(v):
+    match v:
+        case (0, 0):                     # ① 字面量模式：逐元素 ==
+            return "原点"
+        case (x, 0):                     # ② 捕获 + 结构：x 绑第一个元素
+            return f"x 轴上，x={x}"
+        case [a, b, *rest]:              # ③ 序列模式 + 星号
+            return f"序列 a={a} b={b} rest={rest}"
+        case {"name": n}:                # ④ 映射模式
+            return f"名字是 {n}"
+        case Point(x=0, y=y):            # ⑤ 类模式
+            return f"y 轴上的点，y={y}"
+        case code:                       # ⑥ 捕获模式：兜底 + 绑定
+            return f"没认出来：{code!r}"
+```
+
+实测（`python lesson1_match.py`）：
+
+```
+(0, 0)                       → 原点
+(5, 0)                       → x 轴上，x=5
+(5, 6)                       → 序列 a=5 b=6 rest=[]
+[1, 2, 3]                    → 序列 a=1 b=2 rest=[3]
+{'name': 'Ada', 'age': 3}    → 名字是 Ada
+Point(x=0, y=7)              → y 轴上的点，y=7
+hello                        → 没认出来：'hello'
+42                           → 没认出来：42
+```
+
+八行输出里藏着六个必须知道的行为。
+
+**① 字面量模式用 `==`，不是 `is`。** 于是 `(0, 0.0)` 命中 `case (0, 0)`，`True` 命中 `case 1`：
+
+```
+lit((0, 0.0))     → 原点           ← 0 == 0.0
+lit_scalar(True)  → 命中字面量 1    ← True == 1，bool 是 int 子类
+lit_scalar('1')   → 命中字符串 '1'
+```
+
+Kotlin 的 `1 ->` 也是 `equals`，这点一致；但 `True == 1` 是 Python 独有的坑——匹配 int 之前先想清楚 bool 走哪支。
+
+**② `(x, 0)` 里的 `x` 是新绑定，不是拿外面同名变量比较。** 想比较只能上守卫：
+
+```python
+x = 999
+match (7, 0):
+    case (x, 0):                  # x 被重绑成 7，和外面的 999 毫无关系
+        print(x)                  # 7
+```
+
+```
+cap((7,0), 999)  → 命中 (x,0)，x 现在 = 7，外层原来是 999
+cap_wrong_way((7,0), 8) → 第一个元素是 7，不是 8
+```
+
+正确写法是 `case (got, 0) if got == expected:`。守护条件（`if`）是唯一能做"比较外部值"的地方，也是唯一能做范围判断的地方——`case x if 0 <= x < 60:`，因为 Python 没有 `in 0..59` 这种范围模式。
+
+**③ 序列模式只吃 `Sequence`，`str` / `bytes` / 迭代器都不算。** 这对协议解析是好事：字符串不会被当成"字符序列"误拆。
+
+```
+seq([1, 2, 3, 4]) → a=1 b=2 其余=[3, 4]
+seq((1, 2, 3, 4)) → a=1 b=2 其余=[3, 4]   ← tuple 走同一套模式
+seq(range(3))     → a=0 b=1 其余=[2]
+seq_probe('ab')   → 不是序列模式能吃的类型: str
+seq_probe(iter([1,2])) → 不是序列模式能吃的类型: list_iterator
+```
+
+注意 `(0,0)` 和 `[0,0]` 是**同一个模式**：序列模式不区分 list 和 tuple，所以 `case (0, 0)` 也能命中 `[0, 0]`。Kotlin 里 `Pair` 和 `List` 是两个类型，这里不是。另外 `*rest` 只能出现一个，且绑出来的一定是 `list`（哪怕源是 tuple）。
+
+**④ 映射模式是子集匹配：多键无所谓，少键就不中。**
+
+```
+mp({'type':'ping','ts':1})       → 心跳（没取任何值）  ← 多余的键完全不管
+mp({'type':'move','x':1})        → 未知类型 move，剩余键 ['x']  ← 少了 y 就落到下一支
+mp({'type':'jump','h':9})        → 未知类型 jump，剩余键 ['h']
+mp({})                           → 空 dict            ← case {} 匹配任何 dict
+mp(SimpleNamespace(type='ping')) → 根本不是 mapping    ← 属性对象不算，必须 Mapping
+```
+
+`case {}` 是"任意 dict"，`**rest` 抓剩下的键。这就是 `match` 啃 JSON 的全部本钱——Kotlin 里得写 `map["x"] as? Int ?: return`。
+
+**⑤ 类模式 = `isinstance` + `getattr`，不调 `__init__`，但属性访问的副作用照跑。**
+
+```
+cls_kw(Point(0,7))            → 在 y 轴上, y=7
+cls_pos(Point(0,7))           → 位置模式：y=7        ← dataclass 自动生成 __match_args__
+cls_pos_only(NoMatchArgs(0,7))→ TypeError: NoMatchArgs() accepts 0 positional sub-patterns (2 given)
+cls_missing_attr(Half())      → 是 Half，但缺属性 → 这个分支算匹配
+cls_type_only(True)           → bool 分支            ← isinstance，bool 是 int 子类
+类模式匹配 Counted → __post_init__ 调用次数 +1（构造时算的，match 一次都没调）
+cls_prop(HasProp(0))          → 命中 x==0   └ property getter 被调用 1 次
+```
+
+三件事：
+
+- **位置模式 `Point(0, y)` 需要 `__match_args__`**，没有就 `TypeError`——不是"不匹配"，是直接抛异常。`@dataclass` 自动生成，普通类得手写 `__match_args__ = ("x", "y")`。
+- **关键字模式 `Point(x=0)` 不需要 `__match_args__`**，走 `getattr`。属性不存在时 `AttributeError` 被吃掉，当作"不匹配"静默落到下一支——所以属性名写错不会报错，只会永远匹配不上。
+- **属性若是 `@property` 就真的执行。** 喂给 `match` 的类最好是纯 dataclass，别在属性里做 IO 或加锁。
+
+**⑥ 裸名字是兜底捕获，带点号的才是比较。** 这就是开头 `LIMIT` 陷阱的正解：
+
+```
+bare(5)      → 裸 LIMIT → 捕获模式，v=5 被绑上了
+bare(90)     → 裸 LIMIT → 捕获模式，v=90 被绑上了
+dotted(90)   → 点号 LIMIT → 值模式，真的在比较 90
+dotted(5)    → 不匹配
+dotted(Color.RED) → 枚举成员也是值模式
+```
+
+`case ns.LIMIT` / `case Color.RED` 叫**值模式**：先求值再 `==`。所以"和常量比较"要么写 `case 模块.常量`，要么直接用枚举——这也是 Python 里 `Enum` 比 `Int` 常量好使的一个具体理由。另外 `case _:` 和 `case code:` 的唯一区别是 `_` 不绑定变量（通配模式），想留证据就用名字。
+
+补充一个容易被括号骗到的：**`case (x):` 不是单元素元组模式**，括号只是括号，它等价于 `case x:`，捕获一切。要单元素必须写 `(x,)` 或 `[x]`：
+
+```
+f(42)    → capture everything -> 42
+g((9,))  → single -> 9
+g(9)     → no
+```
+
+#### `match` 真正赢的地方：消息路由
+
+它不替代 `when`，它替代"一长串 `isinstance` + `.get()` + 类型转换"。消息分派是主场：
+
+```python
+def dispatch(raw: dict) -> str:
+    match raw:
+        case {"kind": "text", "text": str() as t} if t.strip():
+            return f"渲染文本：{t.strip()[:20]}"
+        case {"kind": "text"}:
+            return "空/空白消息，丢弃"
+        case {"kind": "image", "w": int(w), "h": int(h)} if w * h > 4_000_000:
+            return f"图片过大 {w}x{h}，拒绝"
+        case {"kind": "image", "url": str() as u}:
+            return f"下载图片 {u}"
+        case {"kind": kind, **rest}:
+            return f"未知 kind={kind}，payload={rest}"
+        case _:
+            return "不是 dict，协议错误"
+```
+
+```
+{'kind': 'text', 'text': '  hello  '}       → 渲染文本：hello
+{'kind': 'text', 'text': '   '}             → 空/空白消息，丢弃
+{'kind': 'image', 'w': 8000, 'h': 6000}     → 图片过大 8000x6000，拒绝
+{'kind': 'image', 'url': 'https://x/a.png'} → 下载图片 https://x/a.png
+{'kind': 'voice', 'dur': 3}                 → 未知 kind=voice，payload={'dur': 3}
+not a dict                                  → 不是 dict，协议错误
+```
+
+同样逻辑用 `if/elif` 写要 6 个 `isinstance`、十几个 `.get`、两处 `str` 校验，而且**校验和取值是分开的两步**；`match` 把"形状对不对"和"把值取出来"合成一件事，取出来的值天然是校验过的类型。
+
+但顺序会咬人：`{"kind": "text"}` 只检查键存在，一旦放到第一支前面，第一支永远进不去。**自上而下短路和 `when` 一样，区别是模式匹配的范围更宽，宽模式容易吃掉后面的分支——具体的写前面。**
+
+#### 性能：别为了快用它
+
+六个字符串分支，20 万次、三轮取最小值：
+
+```
+match      命中第 4 分支 0.073 µs/次 (x1.15)   未命中 0.080 µs/次 (x1.26)
+if/elif    命中第 4 分支 0.063 µs/次 (x1.00)   未命中 0.071 µs/次 (x1.12)
+dict.get   命中第 4 分支 0.052 µs/次 (x0.83)   未命中 0.051 µs/次 (x0.80)
+```
+
+`match` 和 `if/elif` 打平（略慢 5~15%，多的是模式匹配框架的开销），纯查表快 20%。它省的是行数，不是 CPU。**单纯分派用 dict，需要结构解构才上 match。**
+
+#### 编译期就挡得住的五类错误
+
+模式的合法性检查在**编译期**（`compile()` 阶段；`ast.parse` 拦不住，所以拿 ast 做检查会漏），报错信息相当直接（`lesson1_match_syntax.py` 逐条复现）：
+
+| 错误写法 | 报错 |
+| --- | --- |
+| `case x:` 后面还有分支 | `name capture 'x' makes remaining patterns unreachable` |
+| `case [x, x]:` | `multiple assignments to name 'x' in pattern` |
+| `case {"a": 1, "a": 2}:` | `mapping pattern checks duplicate key ('a')` |
+| `case [*a, *b]:` | `multiple starred names in sequence pattern` |
+| `case [x] \| [x, y]:` | `alternative patterns bind different names` |
+
+后四条的本质是同一件事：**一个名字在同一模式里被绑两次，或者两条备选路径绑了不同的名字集合**。编译器能挡这些，但挡不住"模式写太宽把后面吃掉"——那得靠你自己按"具体→宽泛"排。
+
+顺带一个能直接用在工作里的结论：如果你写 lint 想拦这类错误，`ast.parse` 一条都拦不到（`lesson1_match_syntax.py` 里 10 条用例 ast 全过），必须走 `compile()`。语法树只管形状，模式语义在编译器里。
+
+#### 和 `when` 的逐项对照
+
 | 能力          | Kotlin `when`     | Python `match`               |
 | ----------- | ----------------- | ---------------------------- |
 | 字面值相等       | `1 -> ...`        | `case 1:` ✓                  |
