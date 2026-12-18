@@ -17,7 +17,7 @@
 >
 > **关于验证**
 >
-> 讲义里所有标注了具体数字的输出，都是在本机实际运行得到的，不是示意。少数无法在沙箱验证的部分（FastAPI 的 HTTP 层、PyInstaller 打包）在正文中单独标注了「未实测」，并说明了原因。
+> 讲义里所有标注了具体数字的输出，都是在本机实际运行得到的，不是示意。当前环境装不了的部分（PyInstaller 打包、真实 Redis/Tempo 等服务、PyTorch）在正文中标注了「未实测」或「按源码给出」，并说明了原因；第 7 课业务层与 HTTP 层均已实跑（`lesson7_api` 下 `python -m pytest -q` 9 passed）。
 >
 > **环境基准**：Windows + Python 3.13 + PyCharm + uv。16 核 CPU。
 
@@ -1015,6 +1015,8 @@ class Order:
 
 ### 3.6 `Protocol`：鸭子类型的类型化写法
 
+Kotlin 的接口要求 `class Circle : Shape` 显式声明。`Protocol` 反过来：**只要方法签名对得上，你就是这个类型**，被依赖方一行不用改。
+
 ```python
 from typing import Protocol, runtime_checkable
 
@@ -1036,7 +1038,202 @@ Circle area=12.57 isinstance=True
 Square area=9.00 isinstance=True
 ```
 
-**只要方法签名对得上，就"是"这个类型。**
+**只要方法签名对得上，就"是"这个类型。** 配套脚本 `lesson3_protocol.py` 把它拆成了 9 组实验，下面每一段输出都是从那儿跑出来的。
+
+#### 隐式满足 vs 显式继承：差别在默认方法
+
+```python
+@runtime_checkable
+class Greeter(Protocol):
+    def name(self) -> str: ...
+
+    def greet(self) -> str:                 # Protocol 里可以写默认实现
+        return f"hello, {self.name()}"
+
+class Implicit:                             # 不继承：白手起家，greet 自己写
+    def name(self) -> str: return "implicit"
+    def greet(self) -> str: return f"hello, {self.name()}"
+
+class Explicit(Greeter):                    # 显式继承 Protocol：白拿 greet
+    def name(self) -> str: return "explicit"
+
+class HalfDone(Greeter):                    # 继承了，但没实现 name
+    pass
+```
+
+```
+Implicit: hello, implicit
+Explicit: hello, explicit | greet 在 Explicit.__dict__: False | 在 MRO 里: True
+HalfDone 没实现 name，照样能实例化；greet 继承自 Protocol，name() 返回的是 ... 的 None -> 'hello, None'
+```
+
+继承 Protocol 唯一的好处是白拿默认方法（`greet` 在 MRO 里但不在自己的 `__dict__`）。**它没有任何"未实现就报错"的约束**：`HalfDone()` 照样实例化，`name()` 落到 Protocol 里 `...` 的函数体上返回 `None`，一路拼出 `'hello, None'`。
+
+> 实践：业务代码默认只做"隐式满足"，别显式继承 Protocol。要"少实现一个方法就不让实例化"，用 `ABC`。
+
+#### 成员可以是什么：方法、数据属性、property
+
+```python
+@runtime_checkable
+class Named(Protocol):
+    name: str                          # 数据成员
+    def hello(self) -> str: ...
+```
+
+```
+HasAll           isinstance(Named)=True  hasattr(name)=True
+HasInstanceAll   isinstance(Named)=True  hasattr(name)=True
+AnnotationOnly   isinstance(Named)=False hasattr(name)=False
+PropertyOnly     isinstance(Named)=True  hasattr(name)=True
+带数据成员时 issubclass -> TypeError: Protocols with non-method members don't support issubclass(). Non-method members: 'name'.
+```
+
+类属性、实例属性、`@property` 都算"有 `name`"；**只写注解不赋值（`name: str`）不算**，`hasattr` 为 False。另外只要 Protocol 带数据成员，`issubclass` 就直接 TypeError——只能对实例 `isinstance`。
+
+#### `@runtime_checkable` 的盲区：只查名字在不在，不查签名
+
+这个最坑。下面四个类**全部** `isinstance(..., Notifier) == True`：
+
+```python
+@runtime_checkable
+class Notifier(Protocol):
+    def send(self, msg: str) -> None: ...
+
+class WrongArity:                          # 多一个必填参数
+    def send(self, msg: str, urgent: bool) -> None: ...
+
+class NotMethod:                           # send 是属性，根本不是方法
+    def __init__(self): self.send = "I am a string"
+
+class WrongParamType:                      # 参数注解是 bytes
+    def send(self, payload: bytes) -> None: ...
+
+class NoReturnType:                        # 连注解都没有
+    def send(self, msg): ...
+```
+
+```
+WrongArity      isinstance=True  调用 TypeError: WrongArity.send() missing 1 required positional argument: 'urgent'
+NotMethod       isinstance=True  调用 TypeError: 'str' object is not callable
+WrongParamType  isinstance=True  sent: str
+调用 OK ← 类型注解运行时不管
+NoReturnType    isinstance=True  sent hello
+调用 OK ← 类型注解运行时不管
+```
+
+- 参数个数不对 → `isinstance` 过，调用才炸；
+- **`send` 是个字符串也能过**——检查的就是 `hasattr(obj, "send")`；
+- 参数注解写成 `bytes`、或者没有注解 → 运行时完全不看。
+
+没加 `@runtime_checkable` 的 Protocol 做 `isinstance` 是直接抛错，不是返回 False：
+
+```
+isinstance -> TypeError: Instance and class checks can only be used with @runtime_checkable protocols
+```
+
+#### 签名校验只在 mypy：`lesson3_protocol_typing.py`
+
+```python
+def total(shapes: list[Shape]) -> float:
+    return sum(s.area() for s in shapes)
+
+total([BadReturn()])                         # area() -> str
+bad: list[Shape] = [Circle(1), Square(2), BadReturn(), BadArity(), NoArea()]
+```
+
+`python -m mypy lesson3_protocol_typing.py`：
+
+```
+lesson3_protocol_typing.py:55: error: List item 0 has incompatible type "BadReturn"; expected "Shape"  [list-item]
+lesson3_protocol_typing.py:55: note: Following member(s) of "BadReturn" have conflicts:
+lesson3_protocol_typing.py:55: note:     Expected:
+lesson3_protocol_typing.py:55: note:         def area(self) -> float
+lesson3_protocol_typing.py:55: note:     Got:
+lesson3_protocol_typing.py:55: note:         def area(self) -> str
+lesson3_protocol_typing.py:56: error: List item 2 has incompatible type "BadReturn"; expected "Shape"  [list-item]
+lesson3_protocol_typing.py:56: error: List item 3 has incompatible type "BadArity"; expected "Shape"  [list-item]
+lesson3_protocol_typing.py:56: error: List item 4 has incompatible type "NoArea"; expected "Shape"  [list-item]
+Found 4 errors in 1 file (checked 1 source file)
+```
+
+同一个文件跑起来是另一幅景象：
+
+```
+Circle ok: 12.56636
+Square ok: 9
+BadReturn  isinstance(Shape)=True
+BadArity   isinstance(Shape)=True
+NoArea     isinstance(Shape)=False
+total([BadReturn()]) -> TypeError: unsupported operand type(s) for +: 'int' and 'str'
+total([BadArity()]) -> TypeError: BadArity.area() missing 1 required positional argument: 'scale'
+```
+
+所以"Protocol 有运行时检查"是错觉：`isinstance` 那关 BadReturn / BadArity 全过，真正炸的是 `total()` 内部调用。三种检查各管一段：
+
+| 查什么 | 运行时 `isinstance` | mypy |
+| --- | --- | --- |
+| 方法名在不在 | ✓ | ✓ |
+| 参数个数 | ✗ | ✓ |
+| 参数 / 返回类型 | ✗ | ✓ |
+| 能不能传进 `total()` | ✗ | ✓ |
+
+**结论：`Protocol` 的价值在静态检查，不在 `isinstance`。** 只有依赖注入装配、插件发现这种"边界"才需要 `@runtime_checkable`，别拿它当类型校验器在热路径上反复跑。
+
+#### 真实用途：泛型 Protocol + 依赖注入
+
+```python
+T = TypeVar("T")
+
+class Repository(Protocol[T]):
+    def save(self, item: T) -> None: ...
+    def all(self) -> list[T]: ...
+
+class InMemoryRepo:                            # 不继承 Repository
+    def __init__(self): self._items: list[str] = []
+    def save(self, item: str) -> None: self._items.append(item)
+    def all(self) -> list[str]: return list(self._items)
+
+def dump(repo: Repository[str]) -> None:       # 只依赖 Protocol，不依赖具体实现
+    repo.save("a"); repo.save("b")
+    print("dump 读到:", repo.all())
+```
+
+```
+dump 读到: ['a', 'b']
+isinstance(InMemoryRepo(), Repository)      = True
+isinstance(x, Repository[str]) -> TypeError: Subscripted generics cannot be used with class and instance checks
+```
+
+两层意思：
+
+1. `Repository[T]` 写一次，`InMemoryRepo` 和第 11 课的 `SqlTaskRepo` 都不用改继承关系就被 mypy 认成实现——"换实现不动调用方"在类型层面也成立。
+2. `isinstance(x, Repository[str])` 不行：运行时的 `isinstance` 不认带下标的泛型。**泛型 + Protocol 只能靠静态检查。**
+
+#### Protocol vs ABC：看约束在什么时候生效
+
+（`StorageProtocol` / `StorageABC` 的定义见 `lesson3_protocol.py` 第 6 节：各带 `save` / `load` 两个方法。）
+
+```python
+class OnlySave:                       # 没继承任何东西，只实现一半
+    def save(self, key, value): ...
+
+class FullDuck:                       # 两个都实现了，也没继承
+    def save(self, key, value): ...
+    def load(self, key): return "v"
+
+class OnlySaveABC(StorageABC):        # 继承 ABC 但只实现一半
+    def save(self, key, value): ...
+```
+
+```
+OnlySave 能实例化吗: OnlySave （Protocol 不拦你new对象）
+isinstance(OnlySave(), StorageProtocol)   = False
+isinstance(FullDuck(), StorageProtocol)   = True
+OnlySaveABC() 实例化 -> TypeError: Can't instantiate abstract class OnlySaveABC without an implementation for abstract method 'load'
+register 后 issubclass(ThirdPartyStore, StorageABC) = True | isinstance = True
+```
+
+`OnlySave()` 想造就能造，Protocol 只在被问到时说 False（静态检查会在传参时报错）；`OnlySaveABC()` 在实例化时就被 ABC 拦住。另外 `ABC.register(X)` 可以后置把第三方类登记成虚拟子类——不改对方代码，但只影响 `isinstance` / `issubclass`，不提供任何实现。
 
 |                 | Kotlin `interface` | `Protocol`             | `ABC` |
 | --------------- | ------------------ | ---------------------- | ----- |
@@ -1044,11 +1241,48 @@ Square area=9.00 isinstance=True
 | 能约束第三方类         | ✗                  | ✓                      | ✗     |
 | 可写默认实现          | ✓                  | ✓                      | ✓     |
 | 运行时可 isinstance | ✓                  | 需 `@runtime_checkable` | ✓     |
+| 缺方法什么时候报错      | 编译期                | mypy 静态检查（运行不管）        | 实例化时 TypeError |
 | 能否被实例化          | ✗                  | ✗                      | ✗     |
 
 **选型**：接口给"自己的类用"→ `ABC`；接口给"别人的类也要满足"→ `Protocol`。Python 生态（pandas、FastAPI）大量用 Protocol，因为它不要求使用者改代码。
 
 > **`runtime_checkable` 的局限**：`isinstance` 只检查**方法名是否存在**，不检查签名。真正的签名校验只在 mypy 静态阶段做。
+
+#### 标准库自带的 Protocol
+
+```python
+from typing import Iterable, Iterator, Sized
+
+isinstance([1, 2], Iterable)     # True
+isinstance("abc", Iterable)      # True
+isinstance(42, Iterable)         # False
+isinstance({1: 2}, Sized)        # True
+isinstance((x for x in [1]), Iterable)   # True，生成器也是 Iterable
+```
+
+```
+isinstance([1,2], Iterable)   = True
+isinstance('abc', Iterable)   = True
+isinstance(42, Iterable)     = False
+isinstance({1:2}, Sized)     = True
+isinstance((x for x in [1]), Iterable) = True | Iterator: True
+collections.abc.Iterable 与 typing.Iterable 是同一个对象吗: False （不是，但 isinstance 行为一致）
+```
+
+`for x in obj` 不要求你继承 `Iterable`，正是因为 `Iterable` 就是一个 Protocol。`typing.Iterable` 和 `collections.abc.Iterable` 不是同一个对象（前者是后者的泛型别名），但 `isinstance` 行为一致；只在注解里用 `typing` 的，要运行时检查用 `collections.abc` 的。
+
+#### 开销：别在热循环里 `isinstance`
+
+10 万次、三轮取最小值：
+
+```
+runtime_checkable Protocol:  0.211 µs/次
+ABC:                         0.139 µs/次
+普通类:                       0.031 µs/次
+Protocol 是普通类的 6.9x
+```
+
+绝对值不大，但比普通 `isinstance` 慢 7 倍。**要在每个元素上做协议检查时，先想是不是该把检查前移到入口做一次。** 更根本的是：类型正确性归 mypy 管，运行时的 `isinstance` 只该用在"外来对象进系统"的那一道门上。
 
 ### 3.7 继承与 MRO
 
@@ -1057,7 +1291,282 @@ MRO: ['D', 'B', 'C', 'A', 'object']
 D().who() = B->C->A
 ```
 
-`class D(B, C)` 时，`super()` 指向的不是"父类"，而是 **MRO 链上的下一个类**——所以 `B.who()` 里的 `super()` 调用到了 `C.who()`。这是 C3 线性化，Kotlin 单继承所以完全没这个概念。
+`class D(B, C)` 时，`super()` 指向的不是"父类"，而是 **MRO 链上的下一个类**——所以 `B.who()` 里的 `super()` 调用到了 `C.who()`。这是 C3 线性化，Kotlin 单继承所以完全没这个概念。配套脚本 `lesson3_mro.py`。
+
+#### MRO 怎么算：C3 的三条规则
+
+1. 子类永远排在自己的父类前面；
+2. 多个父类按 `class D(B, C)` 里的**声明顺序**排；
+3. 每个类在 MRO 里只出现一次，且保持它在各父类 MRO 里的相对次序。
+
+```python
+class O: pass
+class X(O): pass
+class Y(O): pass
+class P(X, Y): pass
+class Q(Y, X): pass
+class R(X): pass
+class S(P, R): pass          # P 和 R 都继承 X，观察 X 排一次还是两次
+```
+
+```
+P.__mro__ = ['P', 'X', 'Y', 'O', 'object']
+Q.__mro__ = ['Q', 'Y', 'X', 'O', 'object']
+S.__mro__ = ['S', 'P', 'R', 'X', 'Y', 'O', 'object']
+```
+
+`S(P, R)` 里 P 和 R 都带 X：X 只出现一次，且保持它在 P 的 MRO（P,X,Y,O）里早于 Y 的次序 → `S,P,R,X,Y,O`。
+
+顺序打架时直接拒绝创建类，不是"随便选一个"：
+
+```python
+class Z(X, Y): pass          # Z 要求 X 在 Y 前
+class W(Y, X): pass          # W 要求 Y 在 X 前
+class Conflict(Z, W): pass
+```
+
+```
+Conflict(Z, W) -> TypeError: Cannot create a consistent method resolution order (MRO) for bases X, Y
+```
+
+#### `super()` 的三种写法
+
+```python
+class Base:
+    def greet(self): return "Base.greet"
+class Left(Base):
+    def greet(self): return "Left->" + super().greet()
+class Right(Base):
+    def greet(self): return "Right->" + super().greet()
+class Both(Left, Right):
+    def greet(self): return "Both->" + super().greet()
+
+b = Both()
+b.greet()                    # 'Both->Left->Right->Base.greet'
+super(Left, b).greet()       # 'Right->Base.greet'   ← 从 Left 之后开始找
+super(Right, b).greet()      # 'Base.greet'
+super(Both, b).greet()       # 'Left->Right->Base.greet'
+```
+
+```
+Both().greet()            = Both->Left->Right->Base.greet
+super(Left, b).greet()    = Right->Base.greet   ← 显式指定起点，跳过 Left
+super(Right, b).greet()   = Base.greet
+super(Both, b).greet()    = Left->Right->Base.greet
+在类外调 super() -> RuntimeError: super(): no arguments
+```
+
+**`super()` 的"下一个"取决于 `type(self).__mro__`，不取决于代码写在哪个类里**：同一段 `Left.greet`，`self` 是 `Left` 时下一个是 `Base`，`self` 是 `Both` 时下一个是 `Right`。无参 `super()` 只能在类的方法体里用（它靠编译器塞的 `__class__` 闭包），普通函数里写就是 RuntimeError。
+
+#### 协作式多重继承：mixin 必须这样写
+
+mixin 是"能叠加的小能力"，代价是每个 `__init__` 都得**调 `super()` 并原样转发参数**，让调用链像洋葱一样穿过去：
+
+```python
+class Core:
+    def __init__(self, name: str, **kw):
+        super().__init__(**kw)
+        self.name = name
+        self.trace.append(f"Core(name={name})")
+
+class TimestampMixin:
+    def __init__(self, *a, **kw):
+        self.trace.append("TimestampMixin: before super")
+        super().__init__(*a, **kw)
+        self.created = "2026-12-16"
+        self.trace.append("TimestampMixin: after super")
+
+class AuditMixin:
+    def __init__(self, *a, **kw):
+        self.trace.append("AuditMixin: before super")
+        super().__init__(*a, **kw)
+        self.audited = True
+        self.trace.append("AuditMixin: after super")
+
+class Service(TimestampMixin, AuditMixin, Core):
+    def __init__(self, name: str):
+        self.trace: list[str] = []
+        super().__init__(name=name)
+```
+
+```
+MRO : ['Service', 'TimestampMixin', 'AuditMixin', 'Core', 'object']
+trace:
+  1. TimestampMixin: before super
+  2. AuditMixin: before super
+  3. Core(name=billing)
+  4. AuditMixin: after super
+  5. TimestampMixin: after super
+name='billing' created='2026-12-16' audited=True
+```
+
+顺序就是 `Service → TimestampMixin → AuditMixin → Core`，每个 `super()` 只是"把接力棒交给 MRO 的下一个"。四条铁律：
+
+1. **每个 `__init__` 都调 `super().__init__(*a, **kw)`**，参数原样转发——mixin 不知道自己后面是谁，不能私吞参数；
+2. **基类放最右，mixin 放左边**：`Service(TimestampMixin, AuditMixin, Core)`；
+3. **mixin 只加能力，不假设自己先跑**：要用下层建好的属性，只能在 `super()` 返回之后用；
+4. 只想"顺手登记子类"、不改 `__init__` 的，用 `__init_subclass__`（见本节末尾）。
+
+#### 三种翻车（前两种不报错）
+
+```python
+class GreedyMixin:                       # ① 自己吃掉了 __init__，不调 super
+    def __init__(self, name):
+        self.name = name
+        self.trace = ["GreedyMixin only"]
+
+class BrokenService(GreedyMixin, Core):
+    pass
+```
+
+```
+5.1 mixin 不调 super:
+    trace = ['GreedyMixin only'] | hasattr(created) = False | hasattr(audited) = False
+```
+
+不报错——`Core.__init__` 根本没跑，`created` / `audited` 都不存在，等有人访问才 AttributeError，现场往往离原因很远。
+
+```python
+class WrongOrder(Core, AuditMixin): pass    # ② 顺序反了
+```
+
+```
+5.2 mixin 放到基类右边:
+    MRO = ['WrongOrder', 'Core', 'AuditMixin', 'object']
+    实例化就炸 -> AttributeError: 'WrongOrder' object has no attribute 'trace'
+    Core 先跑，它的 super() 走到 AuditMixin，而 AuditMixin 读 trace 时 Core 还没建它
+```
+
+这次炸了，但炸点很难懂：`Core.__init__` 先执行，它的 `super()` 顺着 MRO 走到 `AuditMixin`，而 `AuditMixin` 假设 `Core` 已经把 `trace` 建好——实际上 `Core` 刚进函数，还没赋值。**"父类先于子类"是直觉，"按 MRO 逐层传棒"才是机制。**
+
+第三种最直白：mixin 的 `__init__` 只收 `name`，不接 `*a, **kw`，调用方多传的 `level=2` 在 mixin 这层就被拒了：
+
+```python
+class NoKwargsMixin:
+    def __init__(self, name): super().__init__(name)
+
+class Strict(NoKwargsMixin, ExtraArgCore):
+    def __init__(self): super().__init__("x", level=2)   # ← 多传了 level
+```
+
+```
+5.3 mixin 不转发 **kwargs -> TypeError: NoKwargsMixin.__init__() got an unexpected keyword argument 'level'
+```
+
+#### 属性查找顺序
+
+`obj.attr` 的查找：实例 `__dict__` → 类 → MRO 上逐个类。同名属性/方法谁的赢，由 MRO 决定：
+
+```python
+class MixinA:
+    tag = "from MixinA"
+    def hello(self): return "hello from MixinA"
+class MixinB:
+    tag = "from MixinB"
+    def hello(self): return "hello from MixinB"
+class Combined(MixinA, MixinB): pass
+```
+
+```
+类上都有 tag 时取: from MixinA （MixinA 在 MRO 里更靠前）
+方法解析:         hello from MixinA
+实例属性优先:     from instance
+Combined.__mro__: ['Combined', 'MixinA', 'MixinB', 'object']
+```
+
+"实例属性优先"注意：`c.tag = ...` 挂到实例上，下次读取直接命中，不再走到类。
+
+#### 实用 mixin：不改 `__init__` 的能力叠加
+
+多数 mixin 压根不需要 `__init__`：
+
+```python
+class JsonMixin:
+    def to_json(self) -> str:
+        return json.dumps(self.__dict__, default=str, ensure_ascii=False)
+
+class User(JsonMixin):
+    def __init__(self, name, tags):
+        self.name, self.tags = name, tags
+```
+
+```
+User.to_json(): {"name": "Ada", "tags": ["admin", "dev"]}
+```
+
+进阶用法：mixin 覆盖某个方法，自己做一层，再 `super()` 调回被包的实现——
+
+```python
+class CachedMixin:
+    def fetch(self, key: str) -> str:
+        cache = self.__dict__.setdefault("_cache", {})
+        if key not in cache:
+            CALLS.append(key)
+            cache[key] = super().fetch(key)
+        return cache[key]
+
+class RemoteClient:
+    def fetch(self, key: str) -> str:
+        return f"value-of-{key}"
+
+class CachedClient(CachedMixin, RemoteClient):
+    pass
+```
+
+```
+fetch a: value-of-a | fetch a again: value-of-a | 真实调用次数: 1
+```
+
+不继承、只包装，"中间层"是 Python 做缓存 / 重试 / 打点的标准姿势——和第 12 章把缓存层套在 repo 外面、第 13 章给 handler 套日志是同一个思路，区别只是这里用的是继承链，那里用的是函数组合。
+
+#### 标准库里的真实 MRO
+
+```python
+socketserver.ThreadingTCPServer.__bases__    # (ThreadingMixIn, TCPServer)
+```
+
+```
+socketserver.ThreadingTCPServer:
+  bases: ['ThreadingMixIn', 'TCPServer']
+  mro  : ['ThreadingTCPServer', 'ThreadingMixIn', 'TCPServer', 'BaseServer', 'object']
+  → 官方就是 class ThreadingTCPServer(ThreadingMixIn, TCPServer): pass
+  → 跟上面 Service(TimestampMixin, AuditMixin, Core) 完全同一个套路
+```
+
+`socketserver` 的并发服务器就是 `ThreadingMixIn` 叠在 `TCPServer` 上：mixin 在左、基类在右。纯单继承链也照走 C3：
+
+```
+email.mime.text.MIMEText:
+  mro  : ['MIMEText', 'MIMENonMultipart', 'MIMEBase', 'Message', 'object'] ← 纯单继承链，也会用 C3 算
+```
+
+#### `__init_subclass__`：父类顺手登记子类
+
+```python
+class Plugin:
+    registry: dict[str, type] = {}
+
+    def __init_subclass__(cls, **kw):
+        super().__init_subclass__(**kw)
+        key = getattr(cls, "name", None)
+        if key:
+            Plugin.registry[key] = cls
+
+class CsvPlugin(Plugin): name = "csv"
+class JsonPlugin(Plugin): name = "json"
+```
+
+```
+Plugin.registry = {'csv': 'CsvPlugin', 'json': 'JsonPlugin'}
+```
+
+不用手写注册表、不用装饰器：子类定义的那一刻父类的 `__init_subclass__` 就被调用（隐式 classmethod）。这是"定义即注册"最省事的写法。
+
+#### Kotlin 对照：为什么 Python 要传 `super()`，而 Kotlin 要写 `super<A>.foo()`
+
+- Kotlin 的多重继承只允许"一个父类 + 多个接口默认方法"，两个接口撞名时**必须**在调用点写 `super<A>.foo()` 显式选一个，编译器不帮你串链；
+- Python 没有这个"在调用点消歧"的语法，它用**协作式 `super()`**：只要链上每个类都调 `super()`，C3 会把它们串成一条线，每个实现只跑一次（菱形里的 A 只跑一次，正是菱形继承想要的效果）；
+- 代价是：**mixin 不知道自己前面/后面是谁**，顺序由最终类的 MRO 说了算。所以第 1 条铁律（原样转发 `*a, **kw`）不能省。
 
 > **实用建议：Python 里多重继承基本只用于 mixin（混入小能力），不要用来表达"is-a"。** 需要组合时优先 `self.repo = repo`。
 
@@ -1427,16 +1936,32 @@ lesson4_project/
 
 ## 第 5 课　并发：GIL、线程、进程与 asyncio
 
-> 本课所有数字在本机实测（16 核）。
-
+> 本机实测：16 核 CPU、Windows、Python 3.13.14。**CPU 段数字随机器负载/降频波动很大**（同一脚本不同时刻可差 2~3 倍，同一轮里都可能从 2.5s 跳到 7s），所以看同一轮的相对比例，别背绝对值。
 
 > **学完能做到**：① 拿到一个任务，30 秒内判断该用线程、进程还是 asyncio；② 能解释 GIL 为什么在等 I/O 时会放行；③ 用 `TaskGroup` + `timeout` 写出超时取消，不漏异常也不吞取消信号。
 
+### 5.0 文件与跑法
+
+| 文件 | 对应小节 | 跑法 |
+| --- | --- | --- |
+| `lesson5_concurrency.py` | 5.2 三种写法 / 5.4 竞态与字节码 / 5.5 正向要点 | `python lesson5_concurrency.py`（约 55 秒） |
+| `lesson5_cpu_scaling.py` | 5.2 负载翻倍 / 5.3 进程池三道门槛 / 向量化 | `python lesson5_cpu_scaling.py`（约 2.5 分钟；`python lesson5_cpu_scaling.py --quick` 跳过翻倍，约 70 秒） |
+| `lesson5_async_gotchas.py` | 5.5 四个坑 + TaskGroup 取消 | `python lesson5_async_gotchas.py`（约 2 秒） |
+| `lesson5_fastapi_conc.py` | 5.7 三种端点并发对比 | `python lesson5_fastapi_conc.py`（约 4 秒，需 `fastapi` + `httpx`） |
+
+下面每段代码都摘自这四个脚本。四个脚本都把入口收进了 `if __name__ == "__main__":`，原因见 5.3 门槛 3。
+
+---
+
 ### 5.1 先破除三个误解
 
-1. **"Python 不能并发"** —— 错。Python 并发能力很强，只是**多线程不能并行跑 Python 字节码**。I/O 并发完全没问题，CPU 并行靠多进程。
-2. **"加线程池就变快"** —— 只在 I/O 等待型任务上成立。CPU 密集加线程只会更慢。
-3. **"asyncio 是另一套线程"** —— 它是**单线程事件循环**，没有 OS 线程参与调度。
+| 误解 | 真相 | 实测在哪 |
+| --- | --- | --- |
+| **"Python 不能并发"** | 错。Python 并发能力很强，只是**多线程不能并行跑 Python 字节码**。I/O 并发完全没问题，CPU 并行靠多进程 | 5.2 实测 A / B |
+| **"加线程池就变快"** | 只在 I/O 等待型任务上成立。CPU 密集加线程只会持平或更慢 | 5.2 实测 B / C |
+| **"asyncio 是另一套线程"** | 它是**单线程事件循环**，没有 OS 线程参与调度 | 5.5 心跳实验 |
+
+---
 
 ### 5.2 GIL 到底限制什么
 
@@ -1444,85 +1969,295 @@ lesson4_project/
 
 关键在于：**执行 I/O 时会主动释放 GIL。**
 
-| 任务类型                    | 线程能加速吗 | 原因                   |
-| ----------------------- | ------ | -------------------- |
-| 网络请求 / 磁盘 / 数据库         | ✓      | 等待期间释放 GIL           |
-| 纯 Python 计算             | ✗      | 全程持锁，串行 + 切换开销       |
-| C 扩展里的计算（numpy、hashlib） | 部分能    | 好的 C 扩展在长计算中主动释放 GIL |
+| 任务类型 | 线程能加速吗 | 原因 |
+| --- | --- | --- |
+| 网络请求 / 磁盘 / 数据库 | ✓ | 等待期间释放 GIL |
+| 纯 Python 计算 | ✗ | 全程持锁，串行 + 切换开销 |
+| C 扩展里的计算（numpy、hashlib） | 部分能 | 好的 C 扩展在长计算中主动释放 GIL |
 
-**实测 I/O 密集**（3 个 0.5s 阻塞调用）：
+#### 实测 A：I/O 密集——线程和 asyncio 都 3 倍加速
+
+三个 0.5s 的"等"，两种写法分别是什么样（`lesson5_concurrency.py`）：
+
+```python
+def fetch_sync(name: str, delay: float = 0.5) -> str:
+    time.sleep(delay)            # 模拟网络请求：time.sleep 会释放 GIL
+    return f"{name}:ok"
+
+
+async def fetch_async(name: str, delay: float = 0.5) -> str:
+    await asyncio.sleep(delay)   # 非阻塞等待，事件循环可以去干别的
+    return f"{name}:ok"
+```
+
+```python
+names = "abc"
+
+t = time.perf_counter()
+for n in names:
+    fetch_sync(n)                                    # 串行
+print(f"串行        : {time.perf_counter() - t:.2f}s")
+
+t = time.perf_counter()
+with ThreadPoolExecutor(max_workers=3) as ex:
+    list(ex.map(fetch_sync, names))                  # 3 个线程同时 sleep
+print(f"线程池      : {time.perf_counter() - t:.2f}s")
+
+async def run_all() -> None:
+    await asyncio.gather(*(fetch_async(n) for n in names))
+
+t = time.perf_counter()
+asyncio.run(run_all())                               # 单线程，靠 await 切换
+print(f"asyncio     : {time.perf_counter() - t:.2f}s")
+```
 
 ```
 串行        : 1.50s
 线程池      : 0.50s      ← 3 倍加速
-asyncio     : 0.50s      ← 同样 3 倍，但只用一个线程
+asyncio     : 0.51s      ← 同样 3 倍，但只用一个线程
 ```
 
-**实测 CPU 密集**（4 个纯 Python 求和）：
+三个 0.5s 的 `sleep` 一共 1.5s 的墙钟时间：线程版是 3 条 OS 线程同时在睡（**睡的时候不持 GIL**），0.5s 后一起醒；asyncio 版一条线程、三个协程的定时器同时挂在事件循环上，0.5s 后一起醒。**省下来的全是"等"的时间，不是"算"的时间。**
+
+#### 实测 B：CPU 密集——线程白干，进程才并行
+
+同样 4 个任务，这次任务是纯 Python 计算（`lesson5_cpu_scaling.py`）：
+
+```python
+def cpu_work(n: int) -> int:
+    return sum(i * i for i in range(n))   # 纯 Python 循环，全程持有 GIL
+
+
+def serial() -> None:
+    for _ in range(4):
+        cpu_work(10_000_000)
+
+
+def threaded() -> None:
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        list(ex.map(cpu_work, [10_000_000] * 4))
+
+
+def processed() -> None:
+    with ProcessPoolExecutor(max_workers=4) as ex:
+        list(ex.map(cpu_work, [10_000_000] * 4))
+```
+
+三种写法**交替**跑 3 轮、每轮各测一次、取中位数（`three_ways(10_000_000)`）：
 
 ```
-串行        : 6.94s
-线程池 x4   : 6.39s      ← 没有任何并行收益
-进程池 x4   : 2.25s      ← 真正并行
+串行       :  6.85s  (3 轮: 2.47 6.85 7.18，取中位数)
+线程池 x4   :  7.21s  (3 轮: 7.21 7.43 6.60，取中位数)
+进程池 x4   :  1.43s  (3 轮: 1.43 1.30 1.66，取中位数)
 ```
 
-把单任务负载翻倍再测一次：
+（看到第一轮串行 2.47s、后两轮 6~7s 了吧？这就是本机负载/降频的漂移，不是代码问题——所以脚本才要交替跑 3 轮取中位数，比较时只用同一个脚本里的数字。）
+
+- **线程池 7.21s，串行 6.85s**：4 条线程有 4 个核可用，却只能轮流拿 GIL；每拿 5ms 就被切换（`sys.getswitchinterval()` 默认 0.005），切换开销全是净亏。**没有任何并行收益。**
+- **进程池 1.43s，串行 6.85s**：4 个进程各有各的解释器、各有各的 GIL，真正在 4 个核上同时算，中位数之比约 4.8 倍（4 核理论上限就是 4 倍——略超是前面说的漂移，量级是对的）。这个数字已经把 Windows 上约 0.3~0.5s 的进程启动开销算进去了。
+
+#### 实测 C：负载翻倍，线程还是原地踏步
+
+把单任务从 10M 加到 20M 再测一次（`three_ways(20_000_000)`）：
 
 ```
-串行        : 9.23s
-线程池 x4   : 13.17s     ← 争用加剧，反而恶化 43%
-进程池 x4   : 4.12s
+串行       : 13.65s  (3 轮: 8.21 13.65 13.94，取中位数)
+线程池 x4   : 14.43s  (3 轮: 14.14 14.43 14.78，取中位数)
+进程池 x4   :  2.35s  (3 轮: 2.35 2.27 2.97，取中位数)
 ```
+
+串行翻倍（6.85 → 13.65，2.0x），线程也跟着翻倍（7.21 → 14.43，2.0x），进程池几乎线性（1.43 → 2.35，1.6x，启动费被摊薄）。**线程耗时永远 ≈ 串行或更差，不会因为活多就"榨出并行"。**
 
 > **结论是硬的：线程对 CPU 密集任务只能持平或更差。**
 
+---
+
 ### 5.3 三张牌怎么打
 
-**① `threading` / `ThreadPoolExecutor`** —— I/O 密集的兜底方案，适合"手上只有阻塞库"。优点是不用改代码结构：`ex.map(fetch_sync, urls)`。
+#### ① 线程池：I/O 密集的兜底，`map` 就够
 
-**② `multiprocessing` / `ProcessPoolExecutor`** —— CPU 密集唯一选择，但代价大：
+适合"手上只有阻塞库"、又不方便把整条调用链改成 `async` 的代码：
 
-- 进程启动慢（Windows 用 spawn，每个子进程重新导入模块，实测 0.3~0.5s）
-- 参数和返回值必须**可 pickle**（lambda、文件句柄、数据库连接全不行）
-- 数据要**复制**过进程边界
-- **Windows/macOS 必须写 `if __name__ == "__main__":`**，否则子进程重新导入模块会无限递归启动进程
+```python
+from concurrent.futures import ThreadPoolExecutor
 
-**③ `asyncio`** —— I/O 密集的最优解，单线程撑上万连接。代价是**传染性**：async 会沿调用链往上蔓延到入口。
+with ThreadPoolExecutor(max_workers=8) as ex:
+    results = list(ex.map(fetch_sync, urls))   # 顺序与输入一致；异常在取结果时抛
+```
 
-**还有一张隐形的牌：向量化。** 如果瓶颈是数值计算，`numpy` / `polars` 把循环压进 C 层，往往比多进程快一个数量级。**先想 numpy，再想多进程。**
+接口就是 `submit` / `map`，`fetch_sync` 一行不用改（上面 5.2 实测 A 的第二段就是它）。
+
+#### ② 进程池：CPU 密集唯一选择，但要过三道门槛
+
+```python
+from concurrent.futures import ProcessPoolExecutor
+
+with ProcessPoolExecutor(max_workers=4) as ex:
+    list(ex.map(cpu_work, [20_000_000] * 4))
+```
+
+**门槛 1：参数和返回值必须可 pickle**——lambda、闭包、文件句柄、数据库连接全不行：
+
+```python
+try:
+    with ProcessPoolExecutor(max_workers=1) as ex:
+        list(ex.map(lambda x: x * 2, [1, 2, 3]))
+except AttributeError as e:
+    print(f"lambda -> {type(e).__name__}: {e}")
+```
+
+```
+lambda -> AttributeError: Can't get local object 'demo_process_cost.<locals>.<lambda>'
+```
+
+**门槛 2：启动不是免费的**（Windows 用 spawn，每个 worker 重新起解释器 + 导入主模块）：
+
+```python
+t = time.perf_counter()
+with ProcessPoolExecutor(max_workers=1) as ex:
+    pid = ex.submit(os.getpid).result()
+print(f"1 个 worker 起池 + 1 个空任务: {time.perf_counter() - t:.3f}s (pid={pid})")
+
+t = time.perf_counter()
+with ProcessPoolExecutor(max_workers=4) as ex:
+    out = list(ex.map(tiny, range(4)))
+print(f"4 个 worker 起池 + 4 个空任务: {time.perf_counter() - t:.3f}s (结果 {out})")
+```
+
+```
+1 个 worker 起池 + 1 个空任务: 0.350s (pid=9324)
+4 个 worker 起池 + 4 个空任务: 0.542s (结果 [0, 2, 4, 6])
+```
+
+一个空任务也要 0.35s：单个任务短于零点几秒时，启动费比计算本身还贵，别用进程池。
+
+**门槛 3：必须写 `if __name__ == "__main__":`**——子进程会重新导入主模块，没有这层保护，顶层代码会把进程池再创建一遍。去掉保护后的真实报错（子进程侧）：
+
+```
+RuntimeError:
+    An attempt has been made to start a new process before the
+    current process has finished its bootstrapping phase.
+    ...
+        if __name__ == '__main__':
+```
+
+父进程侧看到的是：
+
+```
+concurrent.futures.process.BrokenProcessPool: A process in the process pool was terminated abruptly while the future was running or pending.
+```
+
+本课四个脚本的入口都写在 `if __name__ == "__main__":` 里。
+
+#### ③ asyncio：I/O 密集的最优解，代价是传染性
+
+单线程就能挂几千个并发等待，不需要线程切换、没有锁竞争；代价是 `async` 会沿调用链一路往上蔓延到入口——只要用了，入口、中间层、库全得是 async 的。具体写法见 5.5。
+
+#### ④ 隐形的第四张牌：向量化
+
+如果瓶颈是数值计算，先把循环压进 C：`numpy` / `polars` 常常比多进程快一个数量级，而且没有进程管理和 pickle 的麻烦（`lesson5_cpu_scaling.py`）：
+
+```python
+import numpy as np
+
+n = 20_000_000
+
+# 先 % 1000 再平方求和：避免 int64 溢出（i*i 直接求和会静默回绕）
+def py_loop() -> int:
+    return sum((i * i) % 1000 for i in range(n))
+
+
+def vec() -> int:
+    a = np.arange(n, dtype=np.int64)
+    return int(((a * a) % 1000).sum())
+```
+
+```
+纯 Python 循环: 4.29s  结果 9230000000  (3 轮: 4.42 4.29 3.45)
+numpy 向量化  : 0.37s  结果 9230000000  快 11.7x  (3 轮: 0.367 0.473 0.319)
+```
+
+顺手一个必须知道的坑：不取模直接 `(a*a).sum()`，真值是 `333333283333335000000`，远超 int64 上限 `9.22e18`，numpy 会**静默回绕**成错的数：
+
+```
+不取模的 (a*a).sum() = 1291890006563070912  ← 静默溢出，是错的
+```
+
+**先想 numpy，再想多进程。** 但 dtype 选错时，快是快，数不对。
+
+---
 
 ### 5.4 竞态：`counter += 1` 不是原子操作
 
 ```python
-def bump_racy():
+counter = 0
+
+
+def bump_racy() -> None:
     global counter
     for _ in range(10_000):
         tmp = counter
         time.sleep(0)          # 模拟被抢占
         counter = tmp + 1      # 读-改-写三步
+
+
+def bump_locked(lock: threading.Lock) -> None:
+    global counter
+    for _ in range(10_000):
+        with lock:
+            counter += 1
 ```
 
 ```
-无锁 4 线程累加 40000 次，实际 = 10289
+无锁 4 线程累加 40000 次，实际 = 10768
 加锁 4 线程累加 40000 次，实际 = 40000
 ```
 
-**丢了 3/4 的更新。** `counter += 1` 编译成 `LOAD / ADD / STORE` 三条字节码，任意两条之间都可能切换线程。
-
-
-现实中的让出点不是 `sleep(0)`，而是任何 I/O、任何耗时操作、以及解释器每 5ms 的强制切换。
-
-**修复三选一：**
+**丢了约 3/4 的更新。** 看字节码就明白——`counter += 1` 在 3.13 里不是一条指令，而是**读、加、写**三步（`lesson5_concurrency.py` 的 `demo_race`）：
 
 ```python
-with lock: counter += 1          # 互斥锁
+import dis
 
-results = list(ex.map(work, chunks))   # 干脆不共享
 
-from collections import Counter        # 现成的原子结构
+def _one_bump() -> None:
+    global counter
+    counter += 1
+
+
+print([(i.opname, i.argrepr) for i in dis.get_instructions(_one_bump)])
+```
+
+```
+[('RESUME', ''), ('LOAD_GLOBAL', 'counter'), ('LOAD_CONST', '1'), ('BINARY_OP', '+='), ('STORE_GLOBAL', 'counter'), ('RETURN_CONST', 'None')]
+```
+
+`LOAD_GLOBAL` 把旧值读出来、`BINARY_OP` 加 1、`STORE_GLOBAL` 写回去，任意两步之间都可能被切走（3.10 及以前是 `LOAD` / `ADD` / `STORE` 三条，含义一样）。`time.sleep(0)` 让切换在这里必然发生；现实中的让出点是任何 I/O、任何耗时操作、以及解释器每 5ms 的强制切换。
+
+**`collections.Counter` 也不是原子结构**——它只是 dict 的薄包装，`c["k"] += 1` 还是读-改-写三步。同一个模式测一遍（`bump_counter`）：
+
+```
+Counter 4 线程各 +10000，实际 = 11028（每次不同，但总 < 40000）
+```
+
+#### 修复三选一（都不是 `Counter`）
+
+```python
+# ① 互斥锁：简单，但一次只让一个线程进临界区
+with lock:
+    counter += 1
+
+# ② 干脆不共享：任务切块各自算，主线程合并
+chunks = [[...], [...], [...], [...]]
+with ThreadPoolExecutor(max_workers=4) as ex:
+    parts = list(ex.map(sum, chunks))
+total = sum(parts)
+
+# ③ 各线程把结果放进 queue.Queue / 直接 return，由单线程汇总
 ```
 
 Kotlin 里 `@Volatile`、`AtomicInteger` 是标配，Python 对应 `threading.Lock`、`queue.Queue`。**没有 `synchronized` 关键字，锁必须自己拿。**
+
+---
 
 ### 5.5 asyncio：一个线程 + 一个循环
 
@@ -1531,52 +2266,123 @@ async def fetch_async(name, delay=0.5):
     await asyncio.sleep(delay)      # 挂起自己，把控制权还给循环
     return f"{name}:ok"
 
+
 async def run_all():
     return await asyncio.gather(*(fetch_async(n) for n in "abc"))
+
 
 asyncio.run(run_all())
 ```
 
 心智模型：**事件循环是一个 `while True` 的任务队列**。每个 `await` 是"我要等，先挂起我，你去跑别人"。没有线程切换，没有锁竞争，因为同一时刻只有一个协程在跑。
 
-**与 Kotlin 协程的对应关系：**
+#### 与 Kotlin 协程的对应关系
 
-| Kotlin                        | Python asyncio                   | 备注                   |
-| ----------------------------- | -------------------------------- | -------------------- |
-| `suspend fun`                 | `async def`                      | 都是"可挂起"标记            |
-| `x.await()`                   | `await x`                        | 一样                   |
-| `launch {}`                   | `asyncio.create_task(coro)`      | 立刻排入循环               |
-| `async {}` + `awaitAll()`     | `asyncio.gather(*coros)`         | gather 返回结果列表        |
-| `coroutineScope {}`           | `async with asyncio.TaskGroup()` | **首选**，异常自动传播并取消兄弟任务 |
-| `withTimeout(1.seconds)`      | `asyncio.timeout(1)`             | 抛 `TimeoutError`     |
-| `withContext(Dispatchers.IO)` | `asyncio.to_thread(fn)`          | 把阻塞调用丢线程池            |
-| `Mutex().withLock {}`         | `async with asyncio.Lock()`      |                      |
-| `Channel<T>`                  | `asyncio.Queue()`                |                      |
-| `runBlocking {}`              | `asyncio.run(main())`            | 只在入口用一次              |
-| `job.cancel()`                | `task.cancel()`                  | 内部抛 `CancelledError` |
+| Kotlin | Python asyncio | 备注 |
+| --- | --- | --- |
+| `suspend fun` | `async def` | 都是"可挂起"标记 |
+| `x.await()` | `await x` | 一样 |
+| `launch {}` | `asyncio.create_task(coro)` | 立刻排入循环 |
+| `async {}` + `awaitAll()` | `asyncio.gather(*coros)` | gather 返回结果列表 |
+| `coroutineScope {}` | `async with asyncio.TaskGroup()` | **首选**，异常自动传播并取消兄弟任务 |
+| `withTimeout(1.seconds)` | `asyncio.timeout(1)` | 抛 `TimeoutError` |
+| `withContext(Dispatchers.IO)` | `asyncio.to_thread(fn)` | 把阻塞调用丢线程池 |
+| `Mutex().withLock {}` | `async with asyncio.Lock()` | |
+| `Channel<T>` | `asyncio.Queue()` | |
+| `runBlocking {}` | `asyncio.run(main())` | 只在入口用一次 |
+| `job.cancel()` | `task.cancel()` | 内部抛 `CancelledError` |
 
 > **最大的差别：Python 没有 `Dispatchers.Default`。** Kotlin 协程默认在多线程池调度，CPU 密集能真正并行；Python 的 asyncio 就是**一个线程**，任何 CPU 计算都会堵死整个循环。
 
-**四个必须亲手踩一遍的坑：**
+#### 四个必须亲手踩一遍的坑（全部有复现）
+
+复现脚本：`lesson5_async_gotchas.py`。
 
 **坑 1：`gather` 必须在协程里调用。**
 
 ```python
-asyncio.run(asyncio.gather(*coros))
-# ValueError: a coroutine was expected, got <_GatheringFuture pending>
+try:
+    asyncio.run(asyncio.gather(_one(), _one()))
+except ValueError as e:
+    print(f"ValueError: {e}")
 ```
 
-`gather()` 本身要在运行中的事件循环里才能工作，必须包一层 `async def`。
-
-**坑 2：忘了 `await`。** 少一个 `await`，协程对象根本不执行，而且**不报错**：
-
 ```
-RuntimeWarning: coroutine 'sleep' was never awaited
+ValueError: a coroutine was expected, got <_GatheringFuture pending>
 ```
 
-建议开 `ruff` 的 `RUF006`（检查未 await 的协程）。
+（3.13 还会先打一句 `DeprecationWarning: There is no current event loop`，意思是 gather 在没有运行循环的顶层被调用了。）`gather()` 本身要在运行中的事件循环里才能工作，必须包一层 `async def`：
 
-**坑 3：在 async 函数里调阻塞 API。** 生产事故第一名。
+```python
+async def main():
+    await asyncio.gather(_one(), _one())
+```
+
+**坑 2：忘了 `await`。** 少一个 `await`，协程对象根本不执行，而且**默认不报错**，只在垃圾回收时给一条 `RuntimeWarning`：
+
+```python
+ran: list[str] = []
+
+async def job() -> str:
+    ran.append("真的跑了")
+    return "done"
+
+async def main() -> None:
+    job()                  # 忘了 await：只是创建了协程对象，然后丢掉
+
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always", RuntimeWarning)
+    asyncio.run(main())
+    gc.collect()
+print("ran =", ran)
+print("RuntimeWarning:", [str(w.message) for w in caught if w.category is RuntimeWarning])
+```
+
+```
+ran = []
+RuntimeWarning: ["coroutine 'pitfall_2_forgot_await.<locals>.job' was never awaited"]
+```
+
+警告里的函数全名带 `<locals>`，正好帮你定位。建议开 `ruff` 的 `RUF006`（检查未 await 的协程）。
+
+**坑 3：在 async 函数里调阻塞 API。** 生产事故第一名。挂一个每 10ms 打一次卡的心跳任务，看它在主任务"等 0.5s"期间还能打几次卡：
+
+```python
+async def _heartbeat(stop: asyncio.Event, gaps: list[float]) -> None:
+    last = time.perf_counter()
+    while not stop.is_set():
+        await asyncio.sleep(0.01)
+        now = time.perf_counter()
+        gaps.append(now - last)
+        last = now
+
+async def _blocking_case(kind: str) -> None:
+    stop = asyncio.Event()
+    gaps: list[float] = []
+    hb = asyncio.create_task(_heartbeat(stop, gaps))
+    await asyncio.sleep(0)       # 让心跳任务先启动
+
+    t = time.perf_counter()
+    if kind == "block":
+        time.sleep(0.5)                             # ✗ 阻塞事件循环
+    elif kind == "await":
+        await asyncio.sleep(0.5)                    # ✓ 挂起，循环继续
+    else:
+        await asyncio.to_thread(time.sleep, 0.5)    # ✓ 丢线程池
+    el = time.perf_counter() - t
+
+    stop.set()
+    await hb
+    print(f"{kind:<6} elapsed={el:.3f}s  ticks={len(gaps):<3} max_gap={max(gaps) * 1000:.0f}ms")
+```
+
+```
+block  elapsed=0.500s  ticks=1   max_gap=500ms
+await  elapsed=0.509s  ticks=32  max_gap=27ms
+thread elapsed=0.507s  ticks=33  max_gap=16ms
+```
+
+三个版本主任务都花了约 0.5s，但 `block` 那 0.5s 里事件循环完全停摆：心跳只打了 1 次卡、间隔 500ms——放到线上，这 0.5s 里所有别的请求都进不来。`await asyncio.sleep` 和 `asyncio.to_thread` 期间心跳照常（毫秒级有抖动，`max_gap` 偶尔会到 27ms）。（Windows 定时器粒度 15.6ms，`sleep(0.01)` 实际约 0.016s，所以 0.5s 约 33 次而非 50 次。）
 
 ```python
 async def handler():
@@ -1590,14 +2396,105 @@ async def handler_ok():
 
 > **判断标准：函数体里出现的每个调用，要么是 `await` 的，要么是纯计算的。**
 
-**坑 4：`asyncio.sleep(0)` 不是"让一下"。** 它是"排到队列尾部"，在 CPU 密集循环里加它不会让出时间片，只会变慢。
+**坑 4：`asyncio.sleep(0)` 不是 `time.sleep(0)`**——它是"把控制权交还事件循环一次"。1M 次 `s += i * i` 的循环，分别不 await / 每 1000 次 / 每 10 次 `await asyncio.sleep(0)`，旁边挂一个 ticker：
 
-实测另外两个要点：
+```python
+async def _ticker(ticks: list[int]) -> None:
+    while True:
+        ticks[0] += 1
+        await asyncio.sleep(0.005)
+
+async def _spin(n: int, yield_every: int) -> int:
+    s = 0
+    for i in range(n):
+        s += i * i
+        if yield_every and i % yield_every == 0:
+            await asyncio.sleep(0)
+    return s
+```
 
 ```
-taskgroup: [0, 1, 4, 9, 16] 耗时 0.11s     ← 5 个 0.1s 任务并发
+every=0   :     40ms  yields=0       ticker ticks=0
+every=1000:     69ms  yields=1000    ticker ticks=14
+every=10  :    293ms  yields=100000  ticker ticks=59
+```
+
+两件事：① 它**确实会让出给别的协程**（ticker 从 0 次变成 14 / 59 次）——`time.sleep(0)` 让的是 OS 线程，`asyncio.sleep(0)` 让的是同一线程里的其他协程；② 但每次让位都要绕一圈事件循环（10 万次让位把 40ms 拖到 293ms，约 7 倍），而且**不会**把 GIL 交给别的线程、也不会让 CPU 计算变快。所以别指望在循环里撒 `sleep(0)` 去救一个 CPU 密集的 async 端点——CPU 活请丢 `to_thread` / 进程池。
+
+#### 正向示范：`timeout` / `TaskGroup` / `to_thread`
+
+3.11+ 的三个正解，摘自 `lesson5_concurrency.py` 的 `demo_async()`（下面的取消示范在 `lesson5_async_gotchas.py` 里）：
+
+```python
+async def timeout_demo() -> None:
+    async def slow() -> None:
+        await asyncio.sleep(1)
+
+    try:
+        async with asyncio.timeout(0.2):     # 0.2s 后取消并抛 TimeoutError
+            await slow()
+    except TimeoutError:
+        print("timeout : 0.2s 后放弃等待")
+
+
+async def taskgroup_demo() -> None:
+    async def worker(i: int) -> int:
+        await asyncio.sleep(0.1)
+        return i * i
+
+    t = time.perf_counter()
+    async with asyncio.TaskGroup() as tg:    # 等价 Kotlin coroutineScope
+        tasks = [tg.create_task(worker(i)) for i in range(5)]
+    print(f"TaskGroup: {[t.result() for t in tasks]} 耗时 {time.perf_counter() - t:.2f}s")
+
+
+async def to_thread_demo() -> None:
+    t = time.perf_counter()
+    await asyncio.gather(*(asyncio.to_thread(time.sleep, 0.2) for _ in range(5)))
+    print(f"to_thread: 5 个 0.2s 阻塞调用共 {time.perf_counter() - t:.2f}s")
+```
+
+```
+timeout : 0.2s 后放弃等待
+TaskGroup: [0, 1, 4, 9, 16] 耗时 0.11s     ← 5 个 0.1s 任务并发
 to_thread: 5 个 0.2s 阻塞调用共 0.20s        ← 线程池里真正并行
 ```
+
+TaskGroup 最值钱的是**一个兄弟任务抛异常时自动取消其余任务**，不用手写一串 `cancel()`。加一个 0.05s 后炸掉的 `_boom()`，其余两个睡 10s 的兄弟任务立刻被取消：
+
+```python
+async def _sibling(tag: str, log: list[str]) -> None:
+    try:
+        await asyncio.sleep(10)
+    except asyncio.CancelledError:
+        log.append(f"{tag} 被取消")
+        raise
+
+async def _boom() -> None:
+    await asyncio.sleep(0.05)
+    raise ValueError("boom")
+
+async def cancel_demo() -> None:
+    log: list[str] = []
+    t = time.perf_counter()
+    try:
+        async with asyncio.TaskGroup() as tg:
+            tg.create_task(_sibling("A", log))
+            tg.create_task(_sibling("B", log))
+            tg.create_task(_boom())
+    except* ValueError as eg:
+        print(f"捕获 ExceptionGroup: {eg.exceptions}（{time.perf_counter() - t:.2f}s 就返回，没等 10s）")
+    print("兄弟任务日志:", log)
+```
+
+```
+捕获 ExceptionGroup: (ValueError('boom'),)（0.06s 就返回，没等 10s）
+兄弟任务日志: ['B 被取消', 'A 被取消']
+```
+
+`except*` 是 3.11 的异常组语法（第 2 课）；TaskGroup 会等所有子任务取消完毕，再把 `ExceptionGroup` 抛给外层。Kotlin 的 `coroutineScope` 同构。
+
+---
 
 ### 5.6 GIL 的未来
 
@@ -1607,19 +2504,81 @@ to_thread: 5 个 0.2s 阻塞调用共 0.20s        ← 线程池里真正并行
 - 第三方 C 扩展需要专门编译才能受益，生态覆盖不完整
 - 单线程性能有 5%~10% 损失
 
+当前默认解释器可以直接问它：
+
+```python
+import sys
+print(sys.version.split()[0], "| GIL 启用:", sys._is_gil_enabled())
+```
+
+```
+3.13.14 | GIL 启用: True
+```
+
+（官方文档说明在 `python3.13t` 里这个函数返回 `False`；本机没装 free-threaded 构建，这一条未实测。）
+
 > **结论：现在写代码仍然按 GIL 存在来设计。**
+
+---
 
 ### 5.7 FastAPI 为什么能撑高并发
 
-一句话：**它的整个调用链都是 `async` 的，一个 worker 进程可以同时挂起几千个请求。**
+一句话：**它的整个调用链都是 `async` 的，一个 worker 进程可以同时挂起几千个请求。** 而同步 `def` 端点，FastAPI 会自动丢进线程池（anyio 默认上限 40 个线程）。
 
-| 方案                    | 单进程并发量        | 瓶颈                 |
-| --------------------- | ------------- | ------------------ |
-| Flask + gunicorn（同步）  | 几十到几百         | 每请求一个线程，内存按线程涨     |
-| FastAPI + uvicorn（异步） | 数千            | 事件循环单核，CPU 密集会拖垮全部 |
-| FastAPI + 多 worker    | 数千 × worker 数 | 内存 × worker 数      |
+#### 实测：三种端点写法，10 个并发差 10 倍
+
+`lesson5_fastapi_conc.py` 用 `httpx.ASGITransport` 在进程内直接打 ASGI 应用（不起 uvicorn、不含真实网络），每种端点睡 0.2s，同时发 10 个请求：
+
+```python
+from fastapi import FastAPI
+
+DELAY = 0.2
+app = FastAPI()
+
+@app.get("/async-ok")
+async def async_ok() -> dict[str, bool]:
+    await asyncio.sleep(DELAY)      # ✓ 异步等待：挂起自己，让出事件循环
+    return {"ok": True}
+
+@app.get("/async-block")
+async def async_block() -> dict[str, bool]:
+    time.sleep(DELAY)               # ✗ 阻塞事件循环：这 0.2s 谁都进不来
+    return {"ok": True}
+
+@app.get("/sync")
+def sync_ep() -> dict[str, bool]:
+    time.sleep(DELAY)               # FastAPI 自动把同步 def 丢进线程池
+    return {"ok": True}
+```
+
+```python
+async def bench(client, path: str, n: int):
+    t = time.perf_counter()
+    rs = await asyncio.gather(*(client.get(path) for _ in range(n)))
+    return time.perf_counter() - t, {r.status_code for r in rs}
+```
+
+```
+anyio 默认线程池上限: 40
+/async-ok    10 并发 × 0.2s -> 0.22s  {200}
+/async-block 10 并发 × 0.2s -> 2.02s  {200}
+/sync        10 并发 × 0.2s -> 0.23s  {200}
+/sync        60 并发 × 0.2s -> 0.50s  {200}
+```
+
+- `/async-ok`：10 个请求只花 0.22s，事件循环里 10 个协程一起挂着 `await`，到点一起醒。
+- `/async-block`：同样是 `async def`，里面一句 `time.sleep(0.2)` 不让出循环，10 个请求排成队，**2.02s ≈ 10 × 0.2s**。这就是坑 3 的线上版本。
+- `/sync`：FastAPI 自动丢线程池（默认 40 个），10 并发 0.23s；60 并发 0.50s ≈ 两批（40 + 20）各 0.2s 加调度开销。线程池是有限的，超过 40 个并发请求就会排队。
+
+| 方案 | 单进程并发量 | 瓶颈 |
+| --- | --- | --- |
+| Flask + gunicorn（同步） | 几十到几百 | 每请求一个线程，内存按线程涨 |
+| FastAPI + uvicorn（异步） | 数千 | 事件循环单核，CPU 密集会拖垮全部 |
+| FastAPI + 多 worker | 数千 × worker 数 | 内存 × worker 数 |
 
 > 反过来说，**如果接口里全是 CPU 计算，别用 async**，用 `def` + 多 worker 更实际——FastAPI 会自动把同步 `def` 端点丢进线程池。
+
+---
 
 ### 5.8 练习
 
@@ -1627,6 +2586,8 @@ to_thread: 5 个 0.2s 阻塞调用共 0.20s        ← 线程池里真正并行
 2. 用 `asyncio.Semaphore(2)` 限并发为 2，抓 10 个耗时 0.3s 的页面，要求总耗时接近 `ceil(10/2) * 0.3`。
 3. 写一个 CPU 密集任务（2000 万以内质数个数），比较串行 / 线程池 / 进程池，并解释**为什么进程池第一次特别慢**。
 4. 用 `asyncio.TaskGroup` + `asyncio.timeout` 实现：并发 5 个子任务，整体 1 秒超时，任意一个抛异常时其余全部取消。
+
+> 参考答案见附录 A.5「第 5 课」。
 
 > **本课结论：选型只看一句话——瓶颈在等 I/O 还是算 CPU？**
 >
@@ -1934,7 +2895,7 @@ def iter_records(path: Path) -> Iterator[LogRecord | None]:
 
 ## 第 7 课　FastAPI 后端：分层、校验、依赖注入
 
-> **验证边界**：沙箱无外网，装不了 `fastapi` / `pydantic`。因此 HTTP 层代码**未实跑**（按 FastAPI 0.115 + Pydantic v2 API 编写），业务层已真实运行、断言全过。
+> **验证边界**：业务层与 HTTP 层都已实跑。本机 `fastapi 0.168.3` + `httpx 0.29.0`，在 `lesson7_api` 下执行 `python -m pytest -q` → **9 passed**（另有 5 条 StarletteDeprecationWarning，不影响结果）。
 
 
 > **学完能做到**：① router / service / repo 三层分得开，`service.py` 里没有一行 `import fastapi`；② Pydantic 入出参分离，`response_model` 能把敏感字段挡在外面；③ 测试里用 `dependency_overrides` 换掉真实依赖，不改业务代码。
@@ -2271,7 +3232,7 @@ CMD ["uv", "run", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "800
 
 ## 第 8 课　爬虫与本地脚本
 
-> 沙箱没有外网，所以在本机起了一个**带人为延迟的本地站点**，把整条链路真实跑通。换真实站点时只改起始 URL。
+> 为了可重复、不依赖外网站点，在本机起了一个**带人为延迟的本地站点**，把整条链路真实跑通。换真实站点时只改起始 URL。
 
 
 > **学完能做到**：① 写爬虫的第一行代码是读 `robots.txt`，并且能处理小数 `Crawl-delay`；② 断点续爬用 `queue` / `seen` / `data` 三个集合，状态文件原子替换；③ 限速是全局的，`sleep` 放在锁外。
@@ -2904,7 +3865,6 @@ conn.commit()             # 一次，不是 N 次
 
 ## 第 9 课　大语言模型：从 token 到 Agent
 
-
 > **学完能做到**：① 能算出一次请求的 token 成本，说清中文为什么比英文贵；② 工具调用的控制流全在自己代码里，校验失败把错误原文回传给模型；③ 知道流式要按 `index` 拼 `tool_calls`，429 先读 `Retry-After`。
 
 ### 9.0 先说明验证范围
@@ -2920,7 +3880,17 @@ conn.commit()             # 一次，不是 N 次
 | SSE 流式、tool_calls 分片、429 退避 | ✅ **自建 OpenAI 兼容服务真跑** |
 | 真实模型推理（权重/API） | ❌ 无权重、无 Key，只讲原理 |
 
-代码在 `lesson9_llm/`，共 5 个文件，`python mechanics.py` 可直接运行。（目录里另有一个开工前遗留的 `mock_llm.py`，与本课的 `mock_server.py` 功能重复，可忽略。）
+代码在 `lesson9_llm/`，5 个脚本 + `requirements.txt`。下面每节的代码片段都摘自这 5 个文件，可以对照着读、也可以直接跳过去跑：
+
+| 文件 | 对应小节 | 跑法 |
+|---|---|---|
+| `mechanics.py` | 9.2 分词 / 9.3 注意力 / 9.4 采样 | `python mechanics.py` |
+| `rag.py` | 9.7 切块 / 检索 / 拼上下文 | `python rag.py` |
+| `agent.py` | 9.6 工具调用 4 个场景 | `python agent.py` |
+| `mock_server.py` + `llm_client.py` | 9.8 流式 / 分片 / 429 退避 | 两个终端：`python mock_server.py --port 8899`，再 `python llm_client.py` |
+| `requirements.txt` | `numpy>=1.26`、`tiktoken>=0.7` | `pip install -r requirements.txt` |
+
+（目录里另有一个开工前遗留的 `mock_llm.py`，与本课的 `mock_server.py` 功能重复，可忽略。`tiktoken` 首次运行会拉取 `cl100k_base` 词表并缓存到本地。）
 
 ---
 
@@ -2951,7 +3921,32 @@ next_id = sample(probs)        # 抽一个
 
 ### 9.2 Token：LLM 的计量单位，也是成本单位
 
-LLM 眼里没有字符。`tiktoken` 用的是 GPT-4 真实词表，实测：
+LLM 眼里没有字符。`tiktoken` 用的是 GPT-4 真实词表（BPE），先看它怎么被用：
+
+```python
+import tiktoken
+
+enc = tiktoken.get_encoding("cl100k_base")        # GPT-4 / text-embedding-3 用这个
+
+text = "那只敏捷的棕色狐狸跳过了懒狗。"
+ids = enc.encode(text)                            # str → list[int]（词表编号，不是字符也不是词）
+
+print(len(text), len(ids))                        # 15 字符 → 28 个 token
+print(ids[:4])
+print([enc.decode_single_token_bytes(i) for i in ids[:4]])   # 前 4 个 token 的原始字节
+print(enc.decode(ids) == text)                    # True：encode/decode 可逆
+```
+
+```text
+15 28
+[45932, 96, 92780, 8067]
+[b'\xe9\x82', b'\xa3', b'\xe5\x8f\xaa', b'\xe6\x95']
+True
+```
+
+第一行就够扎眼：**15 个汉字 = 28 个 token**。而且第一个字「那」的 UTF-8 是 `e9 82 a3`，被切成 `b'\xe9\x82'`（id 45932）和 `b'\xa3'`（id 96）两个 token——**一个汉字横跨 token 边界**。这就是为什么不要拿字符数估 token 数。
+
+同法测常用文本，得到这张表：
 
 ```
 样本          字符  token    token/字符
@@ -2974,36 +3969,84 @@ The task has been completed.        6 tok   |   任务已完成。          4 to
 
 #### 贵在哪：生僻字按字节拆
 
-```
-'Kotlin 的 lambda 比 Python 的更啰嗦'
-  id=42      'K'              bytes=b'K'
-  id=15705   'otlin'          bytes=b'otlin'
-  id=44689   ' 的'             bytes=b' \xe7\x9a\x84'      ← 空格粘在词上
-  id=6704    <半个汉字 20e6>    bytes=b' \xe6'              ← 「比」被拆成 3 个字节 token
-  id=107     <半个汉字 af>      bytes=b'\xaf'
-  id=242     <半个汉字 94>      bytes=b'\x94'
-  id=34226   '更'              bytes=b'\xe6\x9b\xb4'        ← 常用字 1 个 token
-  ...「啰嗦」= 5 个 token
+`mechanics.py` 里把一句话逐 token 拆开，`decode` 失败的（因为只有半个汉字）就标出字节：
+
+```python
+enc = tiktoken.get_encoding("cl100k_base")
+text = "Kotlin 的 lambda 比 Python 的更啰嗦"
+for tid in enc.encode(text):
+    raw = enc.decode_single_token_bytes(tid)       # 单个 token 的原始字节
+    try:
+        shown = repr(raw.decode("utf-8"))          # 能解成完整文本就展示
+    except UnicodeDecodeError:
+        shown = f"<半个汉字 {raw.hex()}>"          # 解不开 = 这个 token 只是汉字的一部分
+    print(f"id={tid:<7} {shown:<22} bytes={raw!r}")
 ```
 
-同一句话里，「更」1 token，「比」3 token，「啰嗦」5 token。**BPE 的合并规则是按语料频率学的，常用词合并、生僻字退回字节**。这就是为什么中文里夹杂专业名词时成本会突然上升。
+```
+id=42      'K'                    bytes=b'K'
+id=15705   'otlin'                bytes=b'otlin'
+id=44689   ' 的'                   bytes=b' \xe7\x9a\x84'
+id=12741   ' lambda'              bytes=b' lambda'
+id=6704    <半个汉字 20e6>            bytes=b' \xe6'
+id=107     <半个汉字 af>              bytes=b'\xaf'
+id=242     <半个汉字 94>              bytes=b'\x94'
+id=13325   ' Python'              bytes=b' Python'
+id=44689   ' 的'                   bytes=b' \xe7\x9a\x84'
+id=34226   '更'                    bytes=b'\xe6\x9b\xb4'
+id=28308   <半个汉字 e595>            bytes=b'\xe5\x95'
+id=108     <半个汉字 b0>              bytes=b'\xb0'
+id=161     <半个汉字 e5>              bytes=b'\xe5'
+id=245     <半个汉字 97>              bytes=b'\x97'
+id=99      <半个汉字 a6>              bytes=b'\xa6'
+```
+
+同一句话里，「K / otlin」「 的」「 lambda」「 Python」按词合并，「更」1 个 token，「比」被拆成 3 个字节 token，「啰嗦」被拆成 5 个。**BPE 的合并规则是按语料频率学的，常用词合并、生僻字退回字节**。这就是为什么中文里夹杂专业名词时成本会突然上升。
+
+顺带一提 BPE 的合并是有方向的——`a b c`、`abcdefgh` 这类高频串各 1 个 token，但前面多一个空格的 `' abcdefgh'` 反而要 3 个：
+
+```python
+for s in ["a b c", "abc", "abcdefgh", " abcdefgh"]:
+    print(f"{s!r:<14} → {len(enc.encode(s))} token")
+```
+
+```
+'a b c'        → 3 token
+'abc'          → 1 token
+'abcdefgh'     → 1 token
+' abcdefgh'    → 3 token
+```
 
 #### 推论一：为什么模型算数不靠谱
 
-```
-'1234'      2 tok  ['123', '4']
-'123456'    2 tok  ['123', '456']
-'1234567'   3 tok  ['123', '456', '7']      ← 不是按位对齐的
-'2026-12-09' 6 tok  ['202', '6', '-', '12', '-', '09']
-'3.14159'   4 tok  ['3', '.', '141', '59']   ← 小数点后第三位开始就断了
+用同一个 `enc` 看看数字是怎么被切的：
+
+```python
+for s in ["1234", "123456", "1234567", "2026-12-09", "3.14159"]:
+    ids = enc.encode(s)
+    print(f"{s!r:<14} {len(ids)} tok", [enc.decode([t]) for t in ids])
 ```
 
-**数字在模型眼里是一堆不对齐的碎片**，不是"一个数"。你要它做竖式加法，等于让它对着一堆 `['123','456','7']` 去猜。所以：算数、日期运算、金额计算，**一律交给代码，不要交给模型**。
+```
+'1234'         2 tok ['123', '4']
+'123456'       2 tok ['123', '456']
+'1234567'      3 tok ['123', '456', '7']
+'2026-12-09'   6 tok ['202', '6', '-', '12', '-', '09']
+'3.14159'      4 tok ['3', '.', '141', '59']
+```
+
+**数字在模型眼里是一堆不对齐的碎片**，不是"一个数"：`1234567` 切成 `123|456|7`，`2026-12-09` 切成 `202|6|-|12|-|09`，小数点后第三位 `3.141|59` 就断了。你要它做竖式加法，等于让它对着一堆 `['123','456','7']` 去猜。所以：算数、日期运算、金额计算，**一律交给代码，不要交给模型**。
 
 #### 推论二：上下文是硬预算
 
+每一轮发出去的不是"对话"，是拼好的整段 token 序列，计费按 `encode` 后的长度算：
+
 ```python
-n_tokens = len(enc.encode(system)) + len(enc.encode(user)) + len(enc.encode(history))
+def context_tokens(enc, system: str, history: list[str], user: str) -> int:
+    """一轮请求实际发出去的 token 数 = 所有消息各算各的，不是拼起来再算。"""
+    return (len(enc.encode(system))
+            + sum(len(enc.encode(h)) for h in history)
+            + len(enc.encode(user)))
 ```
 
 128k 上下文听起来很大，但按 1.87 token/字算，**中文有效容量只有 6 万多字**，再减去输出预留和 RAG 塞进来的资料，实际可用的对话轮次远少于直觉。
@@ -3012,20 +4055,44 @@ n_tokens = len(enc.encode(system)) + len(enc.encode(user)) + len(enc.encode(hist
 
 ### 9.3 注意力：可计算的那部分
 
-`mechanics.py` 里用 numpy 手写了缩放点积注意力，40 行，跑得通：
+`mechanics.py` 里用 numpy 手写了缩放点积注意力，核心就两个函数：
 
 ```python
+def softmax(x, axis=-1):
+    """数值稳定版：先减去每行最大值，避免 exp 溢出。"""
+    e = np.exp(x - x.max(axis=axis, keepdims=True))
+    return e / e.sum(axis=axis, keepdims=True)
+
+
 def attention(q, k, v, causal=True):
+    """单头缩放点积注意力。q/k/v 形状 (n, d)。返回 (输出, 权重矩阵)。"""
     d = q.shape[-1]
     scores = q @ k.T / math.sqrt(d)          # (n, n) 两两相关度
     if causal:
+        # 上三角填 -inf：位置 i 只能看到 <= i 的 token
         mask = np.triu(np.full_like(scores, -np.inf), k=1)
-        scores = scores + mask               # 位置 i 只能看到 <= i
+        scores = scores + mask
     weights = softmax(scores)                # 每行归一化
     return weights @ v, weights
 ```
 
-用 6 个手写语义向量（猫/狗/鱼/跑/吃/快）跑出来的权重矩阵：
+再看喂进去的 6 个手写语义向量（4 维 = 动物性 / 犬科 / 水生 / 动作）：
+
+```python
+tokens = ["猫", "狗", "鱼", "跑", "吃", "快"]
+emb = np.array([
+    [1.0, 0.0, 0.0, 0.0],   # 猫
+    [1.0, 0.9, 0.0, 0.0],   # 狗   ← 只比猫多一维「犬科」，所以猫狗最亲近
+    [1.0, 0.0, 0.9, 0.0],   # 鱼   ← 和猫狗共享「动物性」，但犬科=0
+    [0.0, 0.0, 0.0, 1.0],   # 跑
+    [0.0, 0.0, 0.0, 0.9],   # 吃
+    [0.0, 0.0, 0.0, 0.2],   # 快
+])
+
+out, w = attention(emb, emb, emb, causal=True)    # q = k = v = 同一张表
+```
+
+跑出来的权重矩阵：
 
 ```
                猫       狗       鱼       跑       吃       快
@@ -3045,18 +4112,35 @@ def attention(q, k, v, causal=True):
 2. **上三角全是 0** —— 因果掩码，位置 i 看不到未来。这是 GPT 类模型能"逐字生成"的前提
 3. **狗看猫 0.400，看跑 0.000** —— 语义越近，权重越大。`attention is all you need` 的全部内容就这一句
 
+（同一张表把 `causal=False` 跑一遍，「猫」那一行会分给 狗/鱼 各 0.207、跑/吃/快 各 0.126——没有掩码时它也在看"未来"的 token，这就是自回归模型必须加掩码的原因。）
+
 #### 为什么长上下文贵：实测 O(n²)
 
-```
- seq_len      score 矩阵     耗时(ms)     显存/内存(MB)
-     128       128x128        0.7             0.1
-     512       512x512        4.1             1.0
-    1024     1024x1024       15.1             4.0
-    2048     2048x2048       63.5            16.0
-    4096     4096x4096      287.9            64.0
+计时的代码就是这个循环（每次重新生成随机输入，取 3 次平均）：
+
+```python
+for n in (128, 512, 1024, 2048, 4096):
+    q = np.random.default_rng(0).standard_normal((n, 64)).astype(np.float32)
+    t0 = time.perf_counter()
+    for _ in range(3):
+        attention(q, q, q, causal=True)
+    dt = (time.perf_counter() - t0) / 3 * 1000
+    mem = n * n * 4 / 1024 / 1024          # score 矩阵 float32 的字节数 → MB
+    print(f"{n:>8} {f'{n}x{n}':>14} {dt:>11.1f} {mem:>16.1f}")
 ```
 
-**序列长度 ×4，score 矩阵元素 ×16，耗时 ×4~15（超出理论值是因为缓存失效）。** 这张表解释了四件事：
+某一次运行的结果：
+
+```
+ seq_len      score 矩阵     耗时(ms)       显存/内存(MB)
+     128       128x128        0.8             0.1
+     512       512x512        4.0             1.0
+    1024     1024x1024       13.4             4.0
+    2048     2048x2048       59.4            16.0
+    4096     4096x4096      232.2            64.0
+```
+
+**序列长度 ×2，score 矩阵元素 ×4，耗时约 ×4；×4 时（512→2048）4.0ms → 59.4ms ≈ 15 倍。** 耗时列单次波动有 10~30%（同机重跑 0.8~1.0 / 4.0~5.0 / 13~15 / 56~75 / 232~288ms），但斜率不变：内存列是精确的 `n² × 4 字节`，128→4096 正好涨了 1024 倍。这张表解释了四件事：
 
 - 长上下文为什么按 token 阶梯定价
 - KV cache 为什么是推理引擎的核心优化（缓存历史 K/V，避免重算）
@@ -3067,7 +4151,38 @@ def attention(q, k, v, causal=True):
 
 ### 9.4 采样：同一个 prompt 为什么两次回答不同
 
-这一步完全在你的控制之下。实测（10 个候选 token）：
+这一步完全在你的控制之下。`mechanics.py` 里只有两个函数：`softmax` 和下面这个 `sample()`。
+
+#### 先看代码：temperature / top_k / top_p 各改哪一步
+
+```python
+def sample(logits, temperature=1.0, top_k=None, top_p=None, rng=None):
+    """返回 (选中的下标, 处理后并重标定的概率分布)。"""
+    rng = rng or np.random.default_rng(0)
+    z = logits / max(temperature, 1e-6)          # ① 温度：logits 整体缩放，再进 softmax
+
+    if top_k is not None:                        # ② top_k：在 softmax 之前砍 logits
+        kth = np.sort(z)[-top_k]
+        z = np.where(z < kth, -np.inf, z)        # 低于第 k 大的直接 -inf → 概率 0
+
+    p = softmax(z)
+
+    if top_p is not None:                        # ③ top_p：在 softmax 之后按累计概率砍
+        order = np.argsort(-p)                   # 从大到小排序
+        cum = np.cumsum(p[order])                # 累计概率
+        keep = order[: int(np.searchsorted(cum, top_p) + 1)]  # 首次 >= top_p 的最小前缀
+        mask = np.full_like(p, False)
+        mask[keep] = True
+        p = np.where(mask, p, 0.0)               # 砍掉尾巴
+        p = p / p.sum()                          # 砍完必须重标定，否则和不再是 1
+
+    idx = int(rng.choice(len(p), p=p))           # 按处理后的分布抽一个
+    return idx, p
+```
+
+**读代码能读出三个关键事实**：`top_k` 在 softmax 前动 logits，`top_p` 在 softmax 后动概率；`top_p` 之后必须 `p / p.sum()` 重标定；`rng` 默认固定 seed（`default_rng(0)`），所以脚本每次跑出来一样，方便对答案。
+
+实测（10 个候选 token）：
 
 ```
  temperature   非零候选     熵     前 3 概率
@@ -3092,7 +4207,29 @@ top_p=0.99: 保留 8 项, 截断前覆盖原始概率质量 0.9959
 → 候选数随形状自适应
 ```
 
+「截断前覆盖的原始概率质量」是怎么算的？`top_p` 的语义要看清，用 `coverage()` 在归一化之前的分布上数一遍：
+
+```python
+def coverage(logits, top_p):
+    """top_p 截断在『重标定之前』覆盖了多少原始概率质量。"""
+    p = softmax(logits)
+    order = np.argsort(-p)
+    cum = np.cumsum(p[order])
+    n = int(np.searchsorted(cum, top_p) + 1)
+    return n, float(cum[n - 1])       # 保留项数，以及被保留项原本占的总概率
+```
+
+注意 `top_p=0.5` 那一行：保留 2 项，但这两项原本占了 **0.6272**——因为第 1 项不足 0.5，必须把第 2 项整个拿进来，**overshoot 是固有代价**（`p / p.sum()` 又把这 0.6272 放大成 1）。所以 `top_p` 不是"保留 90% 概率质量"，而是"保留到累计首次 ≥ 90% 为止"。
+
 自适应的证据（两个形状不同的分布，同样 `top_p=0.9`）：
+
+```python
+sharp = np.array([10.0, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1])   # 尖锐
+flat  = np.array([2.0, 1.9, 1.8, 1.7, 1.6, 1.5, 1.4, 1.3, 1.2, 1.1])    # 平坦
+for name, lg in (("尖锐分布", sharp), ("平坦分布", flat)):
+    _, p = sample(lg, top_p=0.9)
+    print(f"  {name}: 保留 {int((p > 0).sum())} 项")
+```
 
 ```
 尖锐分布: 保留 1 项      ← 第一个词就吃掉 90%，尾巴全砍
@@ -3102,6 +4239,8 @@ top_p=0.99: 保留 8 项, 截断前覆盖原始概率质量 0.9959
 **所以 `top_p` 通常比 `top_k` 更合理**——它表达的是"保留多少概率质量"，而不是"保留几个"。
 
 #### 贪心解码必然复读（实测）
+
+`temperature` 被 `max(temperature, 1e-6)` 兜底，不会除零；T=0.001 时除完 logits 相差 1000 倍，softmax 直接变成 one-hot：
 
 ```
 T=0.001 连续 8 次采样 → 的的的的的的的的
@@ -3132,6 +4271,25 @@ T=0.001 连续 8 次采样 → 的的的的的的的的
 第 3 层  user      ：本次的真实输入
 ```
 
+三层落到 API 上就是 `messages` 列表——`system` 一条、`user`/`assistant` 成对放 few-shot、最后一条才是真实输入：
+
+```python
+def build_messages(question: str, context: str) -> list[dict]:
+    return [
+        # 第 1 层 system：角色 + 硬约束 + 输出格式。用肯定句，不写"不要…"
+        {"role": "system", "content": (
+            "你是电商客服。只使用 <context> 中的内容回答；"
+            "context 中没有的信息，回答「资料中未提及」。"
+            '输出必须是 JSON：{"answer": str, "source": str}。'
+        )},
+        # 第 2 层 few-shot：2~5 个输入→输出，钉住格式和语气（不计入真实输入，但计入 token）
+        {"role": "user", "content": "问题：券能叠加吗？\n<context>[1] 满 300 减 50 的券不能与折扣活动叠加。</context>"},
+        {"role": "assistant", "content": '{"answer": "不能叠加", "source": "[1]"}'},
+        # 第 3 层 user：本次真实输入
+        {"role": "user", "content": f"问题：{question}\n<context>{context}</context>"},
+    ]
+```
+
 三条硬规则：
 
 **① 格式约束要写成 schema，不要写成嘱咐。**
@@ -3141,7 +4299,7 @@ T=0.001 连续 8 次采样 → 的的的的的的的的
 ✓ 给出 JSON Schema，或用 API 的 response_format / structured output
 ```
 
-"请不要输出多余内容"这类要求，模型的遵守率大概 90%——**剩下 10% 会让你的 `json.loads()` 崩掉**。而 schema 约束是解码层面的，遵守率接近 100%。
+"请不要输出多余内容"这类要求，模型的遵守率大概 90%——**剩下 10% 会让你的 `json.loads()` 崩掉**。而 schema 约束是解码层面的，遵守率接近 100%。（上面 `build_messages` 里把 JSON 形状直接写进 system 的那句，就是"最低配"的 schema：即便如此，也要在代码里 `json.loads` + 校验，不能裸信——9.6 的 `validate_args` 就是干这个的。）
 
 **② 否定指令要改成肯定指令。**
 
@@ -3174,40 +4332,190 @@ T=0.001 连续 8 次采样 → 的的的的的的的的
                               "arguments": "{\"order_id\": \"SO-20261203-001\"}"}}]}
 ```
 
-`agent.py` 里我用脚本化假模型把 4 个真实场景跑了一遍：
+#### 先看代码：schema 就是模型能看到的全部信息
+
+`agent.py` 里的 `TOOLS` 就是发给模型的全部；模型没有别的办法知道工具存在。这是写操作那一个（读操作 `query_order` 同构，只是 `required` 只有 `order_id`）：
+
+```python
+TOOLS = [{
+    "type": "function",
+    "function": {
+        "name": "create_refund",
+        "description": "发起退款。这是写操作，必须在用户明确确认后调用。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "order_id": {"type": "string"},
+                "reason": {
+                    "type": "string",
+                    "enum": ["七天无理由", "质量问题", "发错货", "少件漏发"],
+                },
+                "amount": {"type": "number", "minimum": 0.01},
+            },
+            "required": ["order_id", "reason", "amount"],
+            "additionalProperties": False,
+        },
+    },
+}]
+```
+
+三个工具发出去是 **994 字符 ≈ 497 token**——这是每一轮都要付的固定输入开销，工具越多、`description` 写得越啰嗦，每轮都在烧钱。`required` 和 `enum` 的写法直接决定了 9.6 场景 2 的错误信息长什么样。
+
+#### 先看代码：校验器 hand-written，错误必须带候选值
+
+`agent.py` 不依赖 pydantic，手写了一个够用的 JSON Schema 子集校验器：
+
+```python
+def validate_args(schema: dict, args: object) -> list[str]:
+    errs: list[str] = []
+    props = schema.get("properties", {})
+    required = schema.get("required", [])
+
+    if not isinstance(args, dict):
+        return [f"参数必须是 JSON 对象，收到的是 {type(args).__name__}"]
+
+    for key in required:
+        if key not in args:
+            errs.append(f"缺少必填参数 '{key}'")
+
+    if schema.get("additionalProperties") is False:
+        for key in args:
+            if key not in props:
+                errs.append(f"不认识的参数 '{key}'，可用参数：{list(props)}")
+
+    for key, value in args.items():
+        spec = props.get(key)
+        if not spec:
+            continue
+
+        want = spec.get("type")
+        if want == "string" and not isinstance(value, str):
+            errs.append(f"'{key}' 应为 string，收到 {type(value).__name__}")
+        elif want == "integer" and not (isinstance(value, int) and not isinstance(value, bool)):
+            errs.append(f"'{key}' 应为 integer，收到 {type(value).__name__}")
+        elif want == "number" and not isinstance(value, (int, float)):
+            errs.append(f"'{key}' 应为 number，收到 {type(value).__name__}")
+
+        if "enum" in spec and value not in spec["enum"]:
+            errs.append(f"'{key}' 只能是 {spec['enum']} 之一，收到 {value!r}")
+        if isinstance(value, (int, float)):
+            if "minimum" in spec and value < spec["minimum"]:
+                errs.append(f"'{key}' 不能小于 {spec['minimum']}，收到 {value}")
+            if "maximum" in spec and value > spec["maximum"]:
+                errs.append(f"'{key}' 不能大于 {spec['maximum']}，收到 {value}")
+    return errs
+```
+
+注意 `integer` 那一支特意排除了 `bool`（Python 里 `isinstance(True, int)` 是 `True`）；`enum` 那一支把**候选列表本身**拼进了错误信息——场景 2 能一次改对，靠的就是这句。
+
+#### 先看代码：Agent 循环只有 30 行
+
+`agent.py` 的 `Agent.run` 就是**唯一的控制流**，没有魔法，也没有框架：
+
+```python
+def run(self, goal: str) -> str:
+    messages = [
+        {"role": "system", "content": self.system},
+        {"role": "user", "content": goal},
+    ]
+    self.trace = [f"USER: {goal}"]
+
+    for step in range(1, self.max_steps + 1):
+        reply = self.llm(messages)
+        calls = reply.get("tool_calls") or []
+
+        if not calls:                                    # 不再调工具 → 它想直接回答
+            self.trace.append(f"  [{step}] ASSISTANT 直接回答")
+            return reply.get("content") or ""
+
+        messages.append(reply)                           # 它自己那条 tool_calls 先放回历史
+        for call in calls:
+            name = call["function"]["name"]
+            raw = call["function"]["arguments"]
+            self.trace.append(f"  [{step}] TOOL_CALL {name}  args={raw}")
+
+            parsed = self._parse(raw, name)              # ① 解析 arguments JSON
+            if isinstance(parsed, str):                  #    失败 → 错误文本当观察
+                result = {"validation_errors": [parsed]}
+            else:
+                schema = next(t["function"]["parameters"] for t in TOOLS
+                              if t["function"]["name"] == name)
+                errs = validate_args(schema, parsed)     # ② schema 校验
+                result = ({"validation_errors": errs} if errs
+                          else self._exec(name, parsed)) # ③ 真执行工具
+
+            messages.append({
+                "role": "tool",
+                "tool_call_id": call["id"],              # ④ 用 id 对回是哪一次调用
+                "content": json.dumps(result, ensure_ascii=False),
+            })
+            self.trace.append(f"        OBS {json.dumps(result, ensure_ascii=False)}")
+
+    self.trace.append(f"  [STOP] 达到 max_steps={self.max_steps}，强制终止")
+    return "（达到最大步数，未能完成）"
+```
+
+两个静态方法 `_parse` / `_exec` 各自只有几行，但处理的是同一类事——**任何异常都转成"观察"回给模型，而不是抛出去**：
+
+```python
+@staticmethod
+def _parse(raw: str, name: str):
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as e:
+        return f"arguments 不是合法 JSON（{e.msg}），请重新生成完整的 JSON 对象"
+
+@staticmethod
+def _exec(name: str, args: dict):
+    fn = REGISTRY.get(name)
+    if fn is None:
+        return {"error": f"工具 {name} 不存在，可用工具：{list(REGISTRY)}"}
+    try:
+        return fn(**args)
+    except TypeError as e:                               # 参数名对不上
+        return {"error": f"调用失败：{e}"}
+```
+
+`agent.py` 里我用脚本化假模型（`MockLLM` 按剧本顺序吐回复，接口形状和 OpenAI 一致，换真模型只换这一个类）把 4 个真实场景跑了一遍：
 
 #### 场景 1：正常链路
 
 ```
 USER: 我那个 299 的键盘不想要了，能退吗？订单号 SO-20261203-001
   [1] TOOL_CALL query_order  args={"order_id": "SO-20261203-001"}
-        OBS {"status": "已签收", "amount": 299.0, "sign_date": "2026-12-06", ...}
+        OBS {"order_id": "SO-20261203-001", "status": "已签收", "amount": 299.0, "sign_date": "2026-12-06", "items": "机械键盘 ×1"}
   [2] TOOL_CALL search_kb  args={"query": "退款", "top_k": 2}
-        OBS {"results": [{"title": "退款", "content": "签收后 7 天内可申请退款..."}]}
+        OBS {"results": [{"title": "退款", "content": "签收后 7 天内可申请退款，原路退回，3 个工作日到账。"}, {"title": "退款期限", "content": "签收后 7 天内，以物流签收时间为准。"}]}
   [3] ASSISTANT 直接回答
+
+最终回答：订单 SO-20261203-001 已于 12 月 6 日签收，金额 299 元。签收后 7 天内可申请退款，原路退回，约 3 个工作日到账。
 ```
 
 #### 场景 2：参数不在 enum 里 → 错误原文回给模型 → 改正
 
 ```
-  [1] TOOL_CALL create_refund  args={"reason": "不想要了", "amount": 299}
-        OBS {"validation_errors": ["'reason' 只能是 ['七天无理由', '质量问题',
-             '发错货', '少件漏发'] 之一，收到 '不想要了'"]}
-  [2] TOOL_CALL create_refund  args={"reason": "七天无理由", "amount": 299}
-        OBS {"refund_id": "RF-0001", ...}
+  [1] TOOL_CALL create_refund  args={"order_id": "SO-20261203-001", "reason": "不想要了", "amount": 299}
+        OBS {"validation_errors": ["'reason' 只能是 ['七天无理由', '质量问题', '发错货', '少件漏发'] 之一，收到 '不想要了'"]}
+  [2] TOOL_CALL create_refund  args={"order_id": "SO-20261203-001", "reason": "七天无理由", "amount": 299}
+        OBS {"refund_id": "RF-0001", "order_id": "SO-20261203-001", "reason": "七天无理由", "amount": 299, "eta": "3 个工作日"}
+  [3] ASSISTANT 直接回答
+
+最终回答：已提交退款申请 RF-0001，299 元将在 3 个工作日内原路退回。
 ```
 
-**关键在一句：错误信息必须原文回给模型。** 你如果只返回 `{"error": true}`，它不知道该改什么，会原样重发。你返回带候选值的具体错误，它一次就改对了。
+**关键在一句：错误信息必须原文回给模型。** 你如果只返回 `{"error": true}`，它不知道该改什么，会原样重发。你返回带候选值的具体错误（上面来自 `validate_args` 的 f-string），它一次就改对了。
 
 #### 场景 3：arguments 是半截 JSON
 
 ```
   [1] TOOL_CALL query_order  args={"order_id": "SO-2026
-        OBS {"validation_errors": ["arguments 不是合法 JSON（Unterminated string
-             starting at），请重新生成完整的 JSON 对象"]}
+        OBS {"validation_errors": ["arguments 不是合法 JSON（Unterminated string starting at），请重新生成完整的 JSON 对象"]}
+  [2] ASSISTANT 直接回答
+
+最终回答：订单号不完整，请提供完整的订单号（形如 SO-20261203-001）。
 ```
 
-这在真实模型里很常见（生成被截断、流式中断、`max_tokens` 打满）。**你的 `json.loads` 必须包在 try 里**，并且把解析错误也当成一种"可反馈给模型的观察"。
+这在真实模型里很常见（生成被截断、流式中断、`max_tokens` 打满）。**你的 `json.loads` 必须包在 try 里**，并且把解析错误也当成一种"可反馈给模型的观察"——就是 `_parse` 那 4 行。
 
 #### 场景 4：死循环必须靠 max_steps 兜住
 
@@ -3221,21 +4529,33 @@ USER: 我那个 299 的键盘不想要了，能退吗？订单号 SO-20261203-00
 #### 状态机对照（Kotlin 视角）
 
 ```kotlin
-// Kotlin 里你会这么写
+// Kotlin 里你会这么写：编译器帮你穷举状态
 sealed interface Step
 data class Call(val name: String, val args: JsonObject) : Step
 data class Done(val text: String) : Step
 
-// Python 版本就是一个 while 循环 + dict，没有类型系统帮你
-while step < max_steps:
-    reply = llm(messages)
-    if not reply.get("tool_calls"):
-        return reply["content"]
-    for call in reply["tool_calls"]:
-        messages.append({"role": "tool", "tool_call_id": call["id"], "content": run(call)})
+// when (step) 少写一个分支 → 编译期报错
 ```
 
-**Python 里没有 sealed class 帮你穷举状态**，所以你必须自己写测试覆盖这 4 条路径。这就是第 4 课讲的"类型安全要靠工具补回来"在这里的具体表现。
+对应的 Python 版本就是一个 `while` 循环加 `dict`，没有类型系统帮你：
+
+```python
+def loop(llm, messages, max_steps=6):
+    step = 0
+    while step < max_steps:
+        step += 1
+        reply = llm(messages)
+        if not reply.get("tool_calls"):
+            return reply["content"]
+        for call in reply["tool_calls"]:
+            messages.append({
+                "role": "tool",
+                "tool_call_id": call["id"],
+                "content": run(call),
+            })
+```
+
+（上面这段是示意，正式版就是前面那个 `Agent.run`。）**Python 里没有 sealed class 帮你穷举状态**，所以你必须自己写测试覆盖这 4 条路径。这就是第 4 课讲的"类型安全要靠工具补回来"在这里的具体表现。
 
 ---
 
@@ -3245,13 +4565,30 @@ while step < max_steps:
 
 #### 环节一：切块
 
+切块就是滑窗，代码 10 行，两个参数 `size` 和 `overlap` 直接决定后面检索的天花板：
+
+```python
+def chunk_text(doc_id: str, text: str, size: int = 40, overlap: int = 10) -> list[dict]:
+    """按字符滑窗切块。中文按字符切比按句号切更稳（长句不会爆块）。"""
+    chunks = []
+    start = 0
+    while start < len(text):
+        piece = text[start:start + size]
+        if piece.strip():
+            chunks.append({"id": f"{doc_id}-{len(chunks)}", "doc": doc_id, "text": piece})
+        if start + size >= len(text):
+            break
+        start += size - overlap          # 前进 size - overlap：相邻块共享 overlap 个字
+    return chunks
+```
+
 ```
 8 篇文档 → 16 个块，平均 34 字
 D1-0  退款政策：客户签收后 7 天内可申请退款。审核通过后，款项原路退回支付账户，一般
 D1-1  路退回支付账户，一般 3 个工作日到账。定制商品不支持退款。   ← overlap=10 共享尾部
 ```
 
-块大小对检索的影响（同一个查询）：
+块大小对检索的影响（同一个查询 `钱能退回我的卡里吗`）：
 
 ```
 size=40   块数=16   top3=['D1-1', 'D1-0', 'D5-0']   ← 命中靠前，噪音也进了
@@ -3265,11 +4602,102 @@ size=200  块数=8    top3=['D1-0', 'D5-0', 'D8-0']
 
 没有模型权重，所以我用 **LSA 现场训练语义向量**（log-tf + PPMI + SVD），这是 word2vec 之前的经典做法，机制和预训练嵌入完全一样，只是语料规模不同。
 
+BM25 这一路不装 `jieba`，用字符二元组当词：
+
+```python
+def terms(text: str) -> list[str]:
+    """不装 jieba 的中文分词：字符二元组。单字也保留，兜住「退」这种短查询。"""
+    clean = re.sub(r"[^\w\u4e00-\u9fff]+", "", text)
+    uni = list(clean)
+    bi = [clean[i:i + 2] for i in range(len(clean) - 1)]
+    return uni + bi
+
+class BM25:
+    def __init__(self, corpus: list[str], k1: float = 1.5, b: float = 0.75):
+        self.k1, self.b = k1, b
+        self.docs = [terms(t) for t in corpus]
+        self.tf = [Counter(d) for d in self.docs]
+        self.dl = [len(d) for d in self.docs]
+        self.avgdl = sum(self.dl) / len(self.dl)
+        self.df = Counter()
+        for d in self.docs:
+            self.df.update(set(d))
+        self.N = len(self.docs)
+
+    def idf(self, t: str) -> float:
+        n = self.df.get(t, 0)
+        return math.log(1 + (self.N - n + 0.5) / (n + 0.5))
+
+    def score(self, query: str, i: int) -> float:
+        s = 0.0
+        for t in set(terms(query)):
+            f = self.tf[i].get(t, 0)
+            if not f:
+                continue
+            denom = f + self.k1 * (1 - self.b + self.b * self.dl[i] / self.avgdl)
+            s += self.idf(t) * f * (self.k1 + 1) / denom
+        return s
+```
+
+`terms` 决定"字面"能看到的边界：**没有共同二元组 = 分数 0**，这是 BM25 在改写句上翻车的唯一原因。
+
+LSA 这一路就在 144 句共现语料上现场训练，核心四步（`log1p(tf)` → PPMI → 截断 SVD → 词向量加权平均）：
+
+```python
+@classmethod
+def fit(cls, corpus: list[str], k: int = 64) -> "LSA":
+    tokenized = [terms(t) for t in corpus]
+    vocab = {}
+    for toks in tokenized:
+        for t in toks:
+            vocab.setdefault(t, len(vocab))
+    V, N = len(vocab), len(tokenized)
+
+    # ① log(1+tf) 抑制高频词，比裸计数稳
+    X = np.zeros((V, N), dtype=np.float64)
+    for j, toks in enumerate(tokenized):
+        for t, c in Counter(toks).items():
+            X[vocab[t], j] = math.log1p(c)
+
+    # ② PPMI：把「共现」变成「关联强度」，处理词频不均
+    total = X.sum()
+    pw = X.sum(axis=1, keepdims=True) / total
+    pc = X.sum(axis=0, keepdims=True) / total
+    with np.errstate(divide="ignore", invalid="ignore"):
+        pmi = np.log((X / total) / (pw @ pc))
+    pmi = np.nan_to_num(pmi, nan=0.0, neginf=0.0, posinf=0.0)
+    ppmi = np.maximum(pmi, 0.0)
+
+    # ③ 截断 SVD：取前 k 个奇异值，得到稠密语义空间
+    U, S, _ = np.linalg.svd(ppmi, full_matrices=False)
+    kk = min(k, len(S))
+    word_vec = U[:, :kk] * np.sqrt(S[:kk])
+
+    # ④ idf 只给「文档向量求平均」加权：常见字不该主导语义
+    df = Counter()
+    for toks in tokenized:
+        df.update(set(toks))
+    idf = {t: math.log((1 + N) / (1 + df[t])) + 1 for t in vocab}
+    return cls(vocab, word_vec, idf)
+```
+
 它在 144 句共现语料上学出来的结果——**语料里从没告诉它这些词同义**：
 
 ```
 cos(退款, 退钱) = +0.332        cos(退款, 发票)   = -0.034
 cos(发货, 物流) = +0.384        cos(密码, 优惠券) = -0.019
+```
+
+第三路是 RRF，只看名次不看分数，所以不用管 BM25 的 6.97 和 LSA 的 0.553 量纲怎么对齐：
+
+```python
+def rrf(rankings: list[list[int]], k: int = 60) -> list[tuple[int, float]]:
+    """Reciprocal Rank Fusion：只看名次，不看分数，天然免疫量纲问题。"""
+    acc = defaultdict(float)
+    for r in rankings:
+        for pos, idx in enumerate(r):
+            acc[idx] += 1.0 / (k + pos + 1)
+    return sorted(acc.items(), key=lambda x: -x[1])
 ```
 
 11 条查询的对比：
@@ -3306,6 +4734,25 @@ RRF    top1 = 5/6
 
 #### 环节四：拼上下文时要过滤
 
+拼 prompt 的那段循环，核心就是**双阈值 + token 预算**两道闸：
+
+```python
+budget, used, parts = 200, 0, []
+for i in cand:                                  # cand = hybrid(q)[:4]
+    t = chunks[i]["text"]
+    n = len(enc.encode(t))
+    bm_s = bm25.score(q, i)
+    ls = float(dvecs[i] @ lsa.embed(q))
+    ok = bm_s >= 2.0 or ls >= 0.30              # 双阈值：任一路过线就留下
+    if not ok or used + n > budget:             # 不过线 or 预算不够 → 丢
+        continue
+    used += n
+    parts.append(t)
+
+prompt = "参考资料：\n" + "\n".join(f"[{i + 1}] {p}" for i, p in enumerate(parts))
+prompt += f"\n\n问题：{q}\n要求：只依据参考资料回答，找不到就说不知道。"
+```
+
 ```
 查询：钱能退回我的卡里吗
 块        BM25   LSA cos  token   判定
@@ -3319,64 +4766,204 @@ D5-0     3.29     0.004     42   收下（累计 111/200）   ← 假阳性，�
 
 **注意最后一行**：`D5-0`（优惠券）和查询毫无关系，但 BM25 给了 3.29，过了阈值。这说明双阈值也会漏——**RAG 的错误往往不是"没找到"，而是"找到了一堆看似相关的噪音"**，模型会把噪音当事实用。这就是为什么需要 rerank 模型（第二道打分）和"引用必须标注来源"的 prompt 约束。
 
-还得注意 **模板开销 58 token**：你的 token 预算不能只算资料，`"参考资料：\n[1] ...\n问题：\n要求："` 这些固定文本每轮都要付钱。
+还得注意 **模板开销 58 token**：`"参考资料：\n[1] ...\n问题：\n要求："` 这些固定文本每轮都要付钱——你的 token 预算不能只算资料。
 
 ---
 
 ### 9.8 流式：HTTP 层到底发生了什么
 
-`mock_server.py` 是一个 200 行的 OpenAI 兼容服务，`llm_client.py` 只用标准库去调它。**这段是真跑通的**，不是示意图。
+`mock_server.py` 是一个 150 行的 OpenAI 兼容服务，`llm_client.py` 只用标准库（`urllib`）去调它。**这段是真跑通的**，不是示意图。
 
-#### SSE 协议只有三条规则
+#### 服务端：一帧 SSE 就是一个字符串拼接
+
+`mock_server.py` 里造帧只有这一个函数，把 OpenAI 的 chunk 格式拆开看：
 
 ```python
-for raw in resp:                       # 逐行读，不能 read() 一次性读完
-    line = raw.decode("utf-8", "replace").strip()
-    if not line.startswith("data:"):
-        continue
-    data = line[5:].strip()
-    if data == "[DONE]":
-        return
-    obj = json.loads(data)
+def chunk(delta: dict, finish: str | None = None) -> bytes:
+    payload = {
+        "id": "chatcmpl-mock",
+        "object": "chat.completion.chunk",
+        "created": int(time.time()),
+        "model": MODEL,
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+    }
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode()
 ```
 
-每帧 `data: {...}`、帧间空行、最后 `data: [DONE]`。就这么简单——**没有 WebSocket，没有二进制协议，就是 HTTP chunked + 纯文本**。
+流式时服务端就干一件事——把一段话切成小片、每片写一帧、`flush()`、停 10ms：
+
+```python
+def _stream(self, tool: bool) -> None:
+    self.send_response(200)
+    self.send_header("Content-Type", "text/event-stream")
+    self.send_header("Cache-Control", "no-cache")
+    self.end_headers()
+
+    self.wfile.write(chunk({"role": "assistant", "content": ""}))
+    self.wfile.flush()
+
+    if tool:
+        # tool_calls 的分片：先给 id/name，再把 arguments 拆成碎片
+        self.wfile.write(chunk({"tool_calls": [{
+            "index": 0, "id": "call_mock_1", "type": "function",
+            "function": {"name": "query_order", "arguments": ""},
+        }]}))
+        for i in range(0, len(REPLY_TOOL_ARGS), 8):     # 每 8 个字符一片
+            piece = REPLY_TOOL_ARGS[i:i + 8]
+            self.wfile.write(chunk({"tool_calls": [{
+                "index": 0, "function": {"arguments": piece},
+            }]}))
+            self.wfile.flush()
+            time.sleep(0.01)
+        self.wfile.write(chunk({}, finish="tool_calls"))
+    else:
+        for i in range(0, len(REPLY_TEXT), 3):          # 正文每 3 个字一片
+            self.wfile.write(chunk({"content": REPLY_TEXT[i:i + 3]}))
+            self.wfile.flush()
+            time.sleep(0.01)
+        self.wfile.write(chunk({}, finish="stop"))
+
+    self.wfile.write(b"data: [DONE]\n\n")
+    self.wfile.flush()
+```
+
+#### 客户端：三行协议知识 + 按 index 拼碎片
+
+读 SSE 的循环就三条规则：每帧 `data:` 开头、帧间空行、最后一帧是 `data: [DONE]`。**没有 WebSocket，没有二进制协议，就是 HTTP chunked + 纯文本**。
+
+```python
+def iter_deltas(payload: dict) -> Iterator[Delta]:
+    """解析 SSE。注意：不能 read() 一口气读完，那样就失去流式的意义了。"""
+    with _post(payload) as resp:
+        for raw in resp:                           # 逐行读
+            line = raw.decode("utf-8", "replace").strip()
+            if not line or not line.startswith("data:"):
+                continue                           # 空行/注释帧跳过
+            data = line[5:].strip()
+            if data == "[DONE]":
+                return
+            obj = json.loads(data)
+            choice = obj["choices"][0]
+            delta = choice.get("delta") or {}
+            yield Delta(
+                text=delta.get("content") or "",
+                tool_calls=delta.get("tool_calls") or [],
+                finish_reason=choice.get("finish_reason"),
+            )
+```
+
+关键在拼装：**必须按 `index` 累积字符串，不是替换**。这就是 `Assembled.feed` 的全部内容：
+
+```python
+@dataclass
+class Assembled:
+    """把碎片重新拼成一条完整回复。"""
+    text: str = ""
+    tool_calls: dict[int, dict] = field(default_factory=dict)
+
+    def feed(self, d: Delta) -> None:
+        self.text += d.text
+        for tc in d.tool_calls:
+            idx = tc.get("index", 0)
+            slot = self.tool_calls.setdefault(
+                idx, {"id": "", "name": "", "arguments": ""}
+            )
+            if tc.get("id"):
+                slot["id"] = tc["id"]
+            fn = tc.get("function") or {}
+            if fn.get("name"):
+                slot["name"] = fn["name"]
+            if fn.get("arguments"):
+                slot["arguments"] += fn["arguments"]      # 关键：字符串拼接，不是替换
+
+    def message(self) -> dict:
+        if not self.tool_calls:
+            return {"role": "assistant", "content": self.text}
+        return {
+            "role": "assistant",
+            "content": self.text or None,
+            "tool_calls": [
+                {"id": s["id"], "type": "function",
+                 "function": {"name": s["name"], "arguments": s["arguments"]}}
+                for _, s in sorted(self.tool_calls.items())
+            ],
+        }
+```
 
 #### TTFT 才是用户感知的延迟
 
+一次实测（`python llm_client.py` 对着本机 `mock_server.py`）：
+
 ```
-非流式  : 88ms  → 用户干等 88ms 才看到第一个字
-流式    : 首字 16ms | 全部完成 123ms | 差值 107ms 全是生成时间
+非流式  : 81ms  → 用户干等 81ms 才看到第一个字
+流式    : 首字 3ms | 全部完成 110ms | 差值 107ms 全是生成时间
 ```
 
-**总耗时流式反而更长**（123ms vs 88ms，多了网络分片的开销），但**首字早了 5 倍**。这就是为什么所有聊天产品都做流式——用户不介意等 10 秒，介意的是 10 秒里屏幕一动不动。
+**总耗时流式反而更长**（110ms vs 81ms，多了分帧和网络分片的开销），但**首字早了 20 多倍**。这就是为什么所有聊天产品都做流式——用户不介意等 10 秒，介意的是 10 秒里屏幕一动不动。
+
+（绝对值每次跑都不同：非流式 80~90ms，首字 3~16ms 取决于首次连接；但「差值」稳定在 107ms 左右——正文 28 字 ÷ 每帧 3 字 = 10 帧 × 10ms `sleep`，这部分是服务端人为设定的"生成耗时"。）
 
 #### tool_calls 的 arguments 是碎片
 
+同一份代码跑工具分支，服务端按每 8 个字符切一刀，客户端打出来的就是 4 片：
+
 ```
-收到参数碎片 '{"order_'
-收到参数碎片 'id": "SO'
-收到参数碎片 '-2026120'
-收到参数碎片 '3-001"}'
-拼装结果：{"order_id": "SO-20261203-001"}   json.loads 成功
+    收到参数碎片 '{"order_'
+    收到参数碎片 'id": "SO'
+    收到参数碎片 '-2026120'
+    收到参数碎片 '3-001"}'
+
+  拼装结果 name=query_order
+  arguments={"order_id": "SO-20261203-001"}
+  json.loads 成功 → {'order_id': 'SO-20261203-001'}
 ```
 
-**必须按 `index` 累积字符串，不是替换。** 分片可能把中文、转义引号、甚至一个 UTF-8 字节切成两半。漏掉这个细节，你的流式工具调用会在生产环境偶发 `JSONDecodeError`，而且**只在特定网络条件下复现**。
+**必须按 `index` 累积字符串，不是替换。** 分片可能把中文、转义引号、甚至一个 UTF-8 字节切成两半（跟 9.2 的 BPE 是同一件事：字节没有"字符"概念）。漏掉这个细节，你的流式工具调用会在生产环境偶发 `JSONDecodeError`，而且**只在特定网络条件下复现**。
 
 #### 429 必须先读 Retry-After
 
-```
-[retry] HTTP 429，1s 后第 2 次尝试
-最终成功，总耗时 1.0s
-```
+客户端发请求的 `_post` 里，重试只认三类可重试错误（429/5xx 和网络错误），而且先看服务端给的 `Retry-After`：
 
 ```python
-retryable = e.code in (429, 500, 502, 503, 504)
-if retryable and attempt < retries:
-    wait = float(e.headers.get("Retry-After") or 2 ** attempt)
+def _post(payload: dict, timeout: float = 30.0, retries: int = 3):
+    data = json.dumps(payload, ensure_ascii=False).encode()
+    url = f"{BASE_URL}/chat/completions"
+
+    for attempt in range(1, retries + 1):
+        req = Request(url, data=data, method="POST", headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {API_KEY}",
+        })
+        try:
+            return urlopen(req, timeout=timeout)
+        except HTTPError as e:
+            retryable = e.code in (429, 500, 502, 503, 504)
+            if retryable and attempt < retries:
+                # Retry-After 优先：这是服务端明确告诉你等多久，比自己猜准
+                wait = float(e.headers.get("Retry-After") or 2 ** attempt)
+                print(f"    [retry] HTTP {e.code}，{wait:.0f}s 后第 {attempt + 1} 次尝试")
+                time.sleep(wait)
+                continue
+            body = e.read().decode("utf-8", "replace")[:200]
+            raise RuntimeError(f"HTTP {e.code}: {body}") from e
+        except URLError as e:
+            if attempt < retries:
+                wait = 2 ** attempt
+                print(f"    [retry] 网络错误 {e.reason}，{wait}s 后重试")
+                time.sleep(wait)
+                continue
+            raise
+    raise RuntimeError("unreachable")
 ```
 
-**`Retry-After` 是服务端明确告诉你等多久，比自己猜准。** 没有这个头才退到指数退避。这和爬虫课 8.4 节是同一套逻辑——因为面对的都是"服务端过载"这个物理事实。
+服务端在 `Handler.do_POST` 里用一条特殊消息触发 429 并带上 `Retry-After: 1`，客户端实测输出：
+
+```
+    [retry] HTTP 429，1s 后第 2 次尝试
+  最终成功，总耗时 1.0s（服务端 Retry-After: 1）
+```
+
+**`Retry-After` 是服务端明确告诉你等多久，比自己猜准。** 没有这个头才退到指数退避。这和爬虫课 8.4 节是同一套逻辑——因为面对的都是"服务端过载"这个物理事实。（注意 `e.headers` 是 `http.client.HTTPMessage`，大小写不敏感；`e.read()` 读完 body 才能复用连接，这里也读了。）
 
 ---
 
@@ -3385,6 +4972,19 @@ if retryable and attempt < retries:
 ```
 成本 = 输入 token × 输入单价 + 输出 token × 输出单价 + 重试次数 × 上面两项
 延迟 ≈ TTFT + 输出 token 数 ÷ 输出速度
+```
+
+每一条都能落到一个函数上——响应里的 `usage` 就是账单的原始数据（`llm_client.py` 非流式输出里能看到 `{'prompt_tokens': 128, 'completion_tokens': 24, 'total_tokens': 152}`）：
+
+```python
+# 假设单价：元 / 百万 token（换成你用的模型价目表）
+PRICE_IN, PRICE_OUT = 0.15, 0.60
+
+def cost_cny(usage: dict) -> float:
+    return (usage["prompt_tokens"] * PRICE_IN
+            + usage["completion_tokens"] * PRICE_OUT) / 1_000_000
+
+print(cost_cny({"prompt_tokens": 128, "completion_tokens": 24}))    # 3.36e-05 元
 ```
 
 **输出单价通常是输入的 3~4 倍**，因为输出是逐 token 串行生成的，输入可以并行处理。所以：
@@ -3398,7 +4998,18 @@ if retryable and attempt < retries:
 | prompt caching（前缀缓存） | 重复的 system + few-shot | 依赖厂商支持 |
 | 小模型做分类、大模型做生成 | 路由后的大头 | 两套 prompt 要维护 |
 
-**最容易被忽略的是重试**。一个 3 次重试的失败请求，成本是 1 次的 3 倍，而你可能在监控里只看到"成功 1 次"。**统计成本时要按"实际发出的请求数"算，不是按"成功的请求数"算。**
+**最容易被忽略的是重试**。一个 3 次重试的失败请求，成本是 1 次的 3 倍，而你可能在监控里只看到"成功 1 次"：
+
+```python
+attempts = 0
+for _ in range(3):
+    attempts += 1
+    if call_llm():
+        break
+billed = cost_cny(usage) * attempts      # 按发出次数记账，不是按成功次数
+```
+
+**统计成本时要按"实际发出的请求数"算，不是按"成功的请求数"算。**
 
 ---
 
@@ -3406,39 +5017,59 @@ if retryable and attempt < retries:
 
 这是 LLM 应用和传统开发最大的差别：**没有编译器告诉你对不对**。
 
-最小可用方案（一个下午能搭起来）：
+最小可用方案（`rag.py` 里已经在用）——一份带标注的 `(查询, 期望文档)` 列表，加一个只做计数的评测函数：
 
 ```python
 CASES = [
-    {"input": "钱能退回我的卡里吗", "expect_doc": "D1"},
-    {"input": "VIP 有什么好处",   "expect_doc": "D6"},
+    ("退款多久到账", "D1"),
+    ("钱能退回我的卡里吗", "D1"),
+    ("VIP 有什么好处", "D6"),
     # ... 50 条就够起步
 ]
 
-def evaluate(pipeline, cases):
-    hit = 0
-    for c in cases:
-        got = pipeline(c["input"])
-        hit += got.doc == c["expect_doc"]
-    return hit / len(cases)
+def eval_retriever(fn, cases, chunks, k: int = 3):
+    """fn(q) 返回候选块下标；命中看 top1，MRR 看期望文档排在第几。"""
+    hit, mrr = 0, 0.0
+    for q, gold in cases:
+        docs = [chunks[i]["doc"] for i in fn(q)[:k]]
+        if docs and docs[0] == gold:
+            hit += 1
+        if gold in docs:
+            mrr += 1.0 / (docs.index(gold) + 1)
+    return hit / len(cases), mrr / len(cases)
 ```
 
-三条纪律：
+这个函数就是 9.7 里 `BM25 9/11 (81.8%) MRR=0.818` 那三行的来源。三条纪律：
 
 1. **改 prompt 前先跑一遍基线**，否则你不知道是变好还是变坏
-2. **测试集和调参用的样例必须分开**——否则就是我这节课犯的错（LSA 那个 100%）
+2. **测试集和调参用的样例必须分开**——否则就是我这节课犯的错（LSA 那个 100%）；`rag.py` 里 `EVAL` 和 `EVAL_HARD` 就是两个分开的集合
 3. **指标要分层**：检索命中率 / 回答正确率 / 格式合规率 / 拒答率。一个笼统的"好用"没法优化
 
-**LLM 的回归测试和普通单测的唯一区别是：输出不确定。** 所以断言要写成"包含关键事实"、"格式符合 schema"、"不包含禁用词"，而不是"等于某段文本"。
+**LLM 的回归测试和普通单测的唯一区别是：输出不确定。** 所以断言要写成"包含关键事实"、"格式符合 schema"、"不包含禁用词"，而不是"等于某段文本"：
+
+```python
+import json
+
+def check_factual(answer: str) -> None:
+    assert "7 天" in answer                 # 关键事实必须出现
+    assert "不知道" not in answer           # 不该拒答的用例不能拒答
+
+def check_schema(answer: str) -> None:
+    obj = json.loads(answer)                # 必须能解析
+    assert set(obj) == {"answer", "source"}
+
+def check_refusal(answer: str) -> None:
+    assert "资料中未提及" in answer          # 应该拒答的用例，看它有没有守住
+```
 
 ---
 
 ### 9.11 练习
 
 1. **改 `mechanics.py` 的采样部分**：给 `sample()` 加 `frequency_penalty`（已出现过的 token 减分），把 T=0.001 那 8 个「的」打断。要求打印出惩罚前后的 logits 对比。
-2. **给 `rag.py` 加 rerank**：检索 top-10 后，用"查询词覆盖率 + LSA 相似度"加权重排取 top-3。目标是把 `hard set` 从 5/6 提到 6/6，并且 `寄过来的东西还没收到` 那条要修对。
+2. **给 `rag.py` 加 rerank**：检索 top-10 后，用"查询词覆盖率 + LSA 相似度"加权重排取 top-3。目标是把 `EVAL_HARD` 从 5/6 提到 6/6，并且 `寄过来的东西还没收到` 那条要修对。
 3. **给 `agent.py` 加并发工具调用**：让模型一次返回两个 `tool_calls`（查订单 + 查政策），用 `concurrent.futures` 并行执行，观察 trace 顺序。回答：什么情况下**不能**并发（提示：有依赖的参数）。
-4. **给 `llm_client.py` 加成本核算**：从 `usage` 里读 prompt/completion token，按一张单价表算出这次请求花了多少钱，累计到会话级。要求流式和非流式都能算（提示：流式的 usage 在哪一帧？`stream_options={"include_usage": true}`）。
+4. **给 `llm_client.py` 加成本核算**：在 `demon_non_stream` 的响应里读 `usage`，用 9.9 的 `cost_cny` 算这次请求花了多少钱，累计到会话级。要求流式和非流式都能算（提示：流式的 usage 在哪一帧？`stream_options={"include_usage": true}`，mock_server 目前没实现这一帧，要顺手补上）。
 5. **设计一个评测集**：给你现在手头任意一个 LLM 场景写 30 条带标注的用例，分"应该答"和"应该拒答"两类，跑出基线。**这是本课唯一无法用代码验证、但价值最高的练习。**
 
 ---
@@ -3510,15 +5141,20 @@ lesson10_finetune/
 `lora_calc.py` 是纯算术，没有任何魔法：
 
 ```python
-def full_sft_memory(p, seq, batch, hidden, layers):
-    weights  = 2 * p      # bf16 权重
-    grads    = 2 * p      # bf16 梯度
-    master   = 4 * p      # fp32 主权重（优化器更新用）
-    adam_m   = 4 * p      # AdamW 一阶矩
-    adam_v   = 4 * p      # AdamW 二阶矩
-    activ    = 2 * 10 * seq * batch * hidden * layers
-    return {...}
+def full_sft_memory(p: int, seq: int, batch: int, hidden: int, layers: int) -> dict[str, float]:
+    """全参 SFT（混合精度 + AdamW，无 offload）的显存拆解。"""
+    weights = 2 * p              # bf16 权重
+    grads = 2 * p                # bf16 梯度
+    master = 4 * p               # fp32 master weight（优化器更新用）
+    adam_m = 4 * p               # AdamW 一阶矩
+    adam_v = 4 * p               # AdamW 二阶矩
+    # 激活：粗略 2 * seq * batch * hidden * layers * 几个中间张量（经验系数 ~10）
+    activ = 2 * 10 * seq * batch * hidden * layers
+    return {"权重(bf16)": weights, "梯度(bf16)": grads, "fp32主权重": master,
+            "Adam m": adam_m, "Adam v": adam_v, "激活(粗估)": activ}
 ```
+
+跑法：`python lora_calc.py --model qwen2.5-7b --r 8 --seq 2048 --batch 1`（`--model` 还能换 `qwen2.5-1.5b` / `llama3.1-8b`）。
 
 Qwen2.5-7B（7,615,487,488 参数，逐项算出来的，和官方 7.62B 对得上）：
 
@@ -3537,6 +5173,21 @@ Qwen2.5-7B（7,615,487,488 参数，逐项算出来的，和官方 7.62B 对得�
 - 全参 SFT 的显存 ≈ **16 字节/参数**（不是 2 字节！很多人按 2 算，然后 OOM）
 - LoRA 的显存 ≈ 基座权重 + 激活，梯度与优化器状态只按 adapter 算
 - 7B 全参要 8 张 80G 卡，QLoRA 一张 24G 就能跑
+
+同文件的 `lora_memory()` 是同一套乘法，唯一要盯的是最后那行 `activ`：
+
+```python
+def lora_memory(p_base: int, p_lora: int, seq: int, batch: int, hidden: int, layers: int,
+                base_bits: float = 16) -> dict[str, float]:
+    """LoRA：基座冻结不动，只有 A/B 需要梯度与优化器状态。"""
+    weights = p_base * base_bits / 8        # 基座仍按 bf16 存
+    lora_w = 2 * p_lora                     # A、B 两个矩阵
+    lora_g = 2 * p_lora
+    lora_state = 8 * p_lora                 # AdamW fp32 m + v
+    activ = 2 * 10 * seq * batch * hidden * layers    # 注意：冻结层也要存激活（要反传穿过）
+    return {"基座权重": weights, "LoRA权重+梯度": lora_w + lora_g,
+            "LoRA优化器状态": lora_state, "激活(粗估)": activ}
+```
 
 注意表里最后一行——激活占 3.83 GiB 且**不随方案变化**。LoRA 冻结了权重，但反传还是要穿过每一层，中间激活一个都不能少。所以"LoRA 能让我 batch 开很大"是错觉：省的是参数侧，不是激活侧。想省激活只能减 batch、减长度，或者上梯度检查点。
 
@@ -3558,15 +5209,57 @@ r 翻倍，参数就翻倍，是严格线性的。所以"r 大一点更保险"�
 监督微调（SFT）看着像"继续预训练"，区别只有一个：**只对回答部分算 loss**。
 
 ```python
-def build_sft_ids(q, a):
-    prefix = tok.encode(USER + q + ASSISTANT)
-    answer = tok.encode(a + EOS)
-    ids  = prefix + answer
-    mask = [0] * len(prefix) + [1] * len(answer)     # 提问段不产生梯度
+def build_sft_ids(q: str, a: str) -> tuple[list[int], list[int]]:
+    """
+    拼成一条序列，并给出 loss_mask。
+    [USER] q [ASSISTANT] a [EOS]
+    只有从 [ASSISTANT] 之后（含）的 token 参与 loss —— 这就是 loss masking。
+    """
+    prefix = tok.encode(SPECIAL["user"] + q + SPECIAL["assistant"])
+    answer = tok.encode(a + SPECIAL["eos"])
+    ids = prefix + answer
+    mask = [0] * len(prefix) + [1] * len(answer)
     return ids, mask
 ```
 
 为什么必须这样？如果提问段也算 loss，模型会学会**复述你的问题**——你的 token 有一半花在重复输入上，而且回答质量变差。
+
+变长样本要右侧 pad 到同一长度才凑得成 batch，这一步由 `make_sft_batch()` 做（注意 `lm` 也要跟着右移一位对齐）：
+
+```python
+def make_sft_batch(batch: int, seq: int, gen: torch.Generator, words: list[str]):
+    """SFT batch：右侧 pad 到同一长度，mask 同步 pad 为 0。"""
+    ids_list, mask_list = [], []
+    for _ in range(batch):
+        q, a = make_sft_sample(random.choice(words))     # q="say:word", a=word.upper()+"!"
+        i, m = build_sft_ids(q, a)
+        ids_list.append(i)
+        mask_list.append(m)
+
+    x = torch.full((batch, seq), tok.pad, dtype=torch.long)
+    y = torch.full((batch, seq), tok.pad, dtype=torch.long)
+    lm = torch.zeros((batch, seq), dtype=torch.float)
+    for k, (i, m) in enumerate(zip(ids_list, mask_list)):
+        n = min(len(i), seq)
+        x[k, :n] = torch.tensor(i[:n])
+        # 目标右移一位：位置 t 的 logits 预测 t+1 的 token
+        y[k, :n - 1] = torch.tensor(i[1:n])
+        lm[k, :n - 1] = torch.tensor(m[1:n])
+    lm[:, 0] = 0
+    return x, y, lm
+```
+
+loss_mask 在模型里只有最后两行起作用（`TinyGPT.forward`）：
+
+```python
+loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.reshape(-1),
+                       reduction="none")
+if loss_mask is not None:
+    m = loss_mask.reshape(-1).float()
+    loss = (loss * m).sum() / m.sum().clamp(min=1)     # 只在 mask==1 的位置取平均
+else:
+    loss = loss.mean()
+```
 
 这里有个新手必踩的坑：**loss mask 和 attention mask 是两件事**。
 
@@ -3638,6 +5331,87 @@ w = base.weight.data + self.scaling * (self.B.data @ self.A.data)
 ### 10.4 实测：全参 vs LoRA vs 只训 head
 
 实验设置：先在一个小语料上预训练出基座（验证 loss 0.66），再在指令数据上做 SFT，任务是 `say:hello` → `HELLO!`（复制 + 大写 + 感叹号）。800 步，同一份数据，同一个随机种子。
+
+实验主体就是 `sft_lora.py` 的 `finetune()` —— 三个方案只差 `mode` 一个字符串（节选，略去计时和 merge 检查）：
+
+```python
+def finetune(mode: str, r: int = 8, targets=("q_proj", "v_proj"), steps: int = 800,
+             lr: float = 1e-3, batch: int = 16) -> dict:
+    model = TinyGPT(cfg())
+    model.load_state_dict(load_base().state_dict())      # 每一行都从同一个基座出发
+
+    if mode == "full":
+        for p in model.parameters():
+            p.requires_grad = True
+        opt_params = list(model.parameters())
+        lr = lr * 0.5                                   # 全参 lr 必须更低，否则一步毁掉基座
+    elif mode == "lora":
+        n = inject_lora(model, r=r, targets=targets)
+        opt_params = [p for p in model.parameters() if p.requires_grad]
+        assert len(opt_params) == 2 * n                 # 每层只多 A、B 两个张量
+    elif mode == "head":
+        for p in model.parameters():
+            p.requires_grad = False
+        model.lm_head.weight.requires_grad_(True)
+        opt_params = [model.lm_head.weight]
+
+    opt = torch.optim.AdamW(opt_params, lr=lr, weight_decay=0.0)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps)
+    pre_x, pre_y = eval_batch()                          # 固定的预训练验证 batch
+    pre_loss_before = eval_loss(model, pre_x, pre_y)     # 「遗忘」的基线
+
+    loss_hist = []
+    for step in range(steps):
+        x, y, m = make_sft_batch(batch, cfg().max_seq, gen, tr_words)
+        _, loss = model(x, y, m)                         # m 就是 10.2 的 loss_mask
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        opt.step()
+        sched.step()
+        loss_hist.append(loss.item())
+
+    pre_loss_after = eval_loss(model, pre_x, pre_y)      # 遗忘 = after - before
+    acc, _ = eval_task_acc(model, TRAIN_WORDS)           # 见过的词
+    acc_oov, _ = eval_task_acc(model, OOV_WORDS)         # 生词
+    return {"trainable": count(model)[1], "sft_loss": sum(loss_hist[-20:]) / 20,
+            "acc": acc, "acc_oov": acc_oov,
+            "pre_loss_before": pre_loss_before, "pre_loss_after": pre_loss_after}
+```
+
+「任务准确率」不是看 loss，而是真的让模型生成、逐字比对（`eval_task_acc`）：
+
+```python
+@torch.no_grad()
+def eval_task_acc(model: nn.Module, words: list[str], max_new: int = 24):
+    model.eval()
+    exact = 0
+    for w in words:
+        q, a = make_sft_sample(w)                        # a = w.upper() + "!"
+        prompt = tok.encode(SPECIAL["user"] + q + SPECIAL["assistant"])
+        idx = torch.tensor([prompt])
+        out = []
+        for _ in range(max_new):
+            logits, _ = model(idx)
+            nxt = logits[0, -1].argmax().item()          # 贪心解码
+            if nxt == tok.stoi[SPECIAL["eos"]]:
+                break
+            out.append(nxt)
+            idx = torch.cat([idx, torch.tensor([[nxt]])], dim=1)
+        exact += (tok.decode(out) == a)
+    model.train()
+    return exact / len(words)
+```
+
+表里每一行则由 `main()` 里的 `plan` 依次调 `finetune` 跑出来——顺序就是「先试最便宜的」：
+
+```python
+plan = [("full", 0, ATT_TARGETS, 1e-3)]                                   # 全参
+plan += [("lora", r, ATT_TARGETS, 1e-3) for r in (1, 2, 4, 8, 16)]        # 扫 r
+plan.append(("lora", 8, ALL_TARGETS, 1e-3))                               # 注入到 MLP：参数 5 倍
+plan.append(("lora", 8, ATT_TARGETS, 2e-4))                               # 同 r，只降学习率
+plan.append(("lora", 8, ALL_TARGETS, 2e-4))
+plan.append(("head", 0, ATT_TARGETS, 1e-3))                               # 只训 lm_head
+```
 
 | 方案 | r | lr | 可训练参数 | 占比 | 任务 loss | 见过的词 | 生词 | 预训练 loss | 遗忘 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -3719,6 +5493,44 @@ t = np.array(levels) / abs(max(levels, key=abs))            # 归一化到 [-1,1
 - int4 从 per-tensor 换到 group=64，误差从 18.8% 砍到 9.3%。"分组"是 4 bit 能用的前提
 - int3 还能看（19.9%），int2 崩了（46.3%）。**4 bit 是甜点，3 bit 勉强，2 bit 别碰**——这就是为什么生产上全是 4 bit
 
+「per-tensor vs group=64」的差别全在下面两个函数里（`quantize.py`，节选 int4 / nf4 分支）：
+
+```python
+def _quant_group(w: np.ndarray, levels: np.ndarray) -> np.ndarray:
+    """一个 group 的权重压到候选电平上再还原：找最近邻 → 乘以 scale。"""
+    scale = np.abs(w).max()                      # 每块一个 scale（absmax）
+    if scale < 1e-12:
+        return w.copy()
+    norm = np.clip(w / scale, -1.0, 1.0)
+    idx = np.abs(norm[..., None] - levels).argmin(axis=-1)
+    return levels[idx] * scale
+
+def qdq(w: np.ndarray, mode: str, group: int = 64) -> np.ndarray:
+    """quantize-dequantize：模拟「存成低精度、算的时候再展开」。"""
+    if mode == "int4_tensor":                    # 整个矩阵共用一个 scale
+        return _quant_group(w.ravel(), np.linspace(-1, 1, 16)).reshape(w.shape)
+    if mode in ("int4_group", "nf4_group"):
+        lv = np.linspace(-1, 1, 16) if mode == "int4_group" else NF4   # NF4 就是上面那 16 个 level
+        flat = w.ravel()
+        pad = (-len(flat)) % group
+        if pad:
+            flat = np.concatenate([flat, np.zeros(pad, dtype=flat.dtype)])
+        blocks = flat.reshape(-1, group)         # 每 64 个权重切一块
+        q = np.stack([_quant_group(b, lv) for b in blocks]).ravel()[: w.size]
+        return q.reshape(w.shape)
+```
+
+表里 `bits/weight` 那一列（为什么 NF4 是 4.13 而不是 4.00）来自 `bits_per_weight()`：
+
+```python
+def bits_per_weight(mode: str, group: int = 64) -> float:
+    if mode == "int4_group":
+        return 4 + 32 / group                    # 每 group 一个 fp32 scale → 4.50
+    if mode == "nf4_group":
+        # 双重量化：scale 也被压成 8 bit，每 256 个 group 再存一个 fp32 偏移 → 4.13
+        return 4 + 8 / group + 32 / (group * 256)
+```
+
 整模型量化后看 loss，基座 0.663：
 
 | 方案 | loss | 差 | 体积 |
@@ -3763,6 +5575,33 @@ B: 量化基座 + 高精度 adapter   acc=100%
 | 32 | 148.1 ms | 1,584 | 104.1 ms | 66 | 24.0x | 1.4x |
 | 48 | 214.3 ms | 2,760 | 158.0 ms | 82 | 33.7x | 1.4x |
 
+（同机重跑波动很大：保存下来的另一次输出是 16.3/84.9 → 11.6 ms、39.5/100.6 → 0.4x、211.4/156.4 → 1.4x。**看趋势别看绝对值**：n 越大节省越多。）
+
+两个生成循环只差一件事——`gen_naive` 每步都重算全部历史，`gen_cached` 只在第一步（prefill）算提示，之后每步只喂 1 个 token（省掉计时）：
+
+```python
+@torch.no_grad()
+def gen_naive(model, prompt_ids, n_new: int):
+    ids = list(prompt_ids)
+    out = []
+    for _ in range(n_new):
+        logits, _ = model(torch.tensor([ids]))          # 每次都把「提示 + 已生成」重算
+        nxt = int(logits[0, -1].argmax())
+        ids.append(nxt); out.append(nxt)
+    return out
+
+@torch.no_grad()
+def gen_cached(model, prompt_ids, n_new: int):
+    logits, kv = model.step(torch.tensor([prompt_ids]))  # prefill：整段提示算一次
+    out = [int(logits[0, -1].argmax())]
+    pos = len(prompt_ids)
+    for _ in range(n_new - 1):
+        logits, kv = model.step(torch.tensor([[out[-1]]]), cache=kv, pos_offset=pos)
+        out.append(int(logits[0, -1].argmax()))          # decode：每步 1 个 token
+        pos += 1
+    return out
+```
+
 不缓存的话，每生成一个 token 都要把"提示 + 已生成的全部"重算一遍，总计算量是 O(n²)。
 
 差额去哪了？单步拆开看：**处理 35 个 token 的一次前向 3.9 ms，处理 1 个 token 1.8 ms**。计算量差 35 倍，耗时只差 2.2 倍——因为每步的固定开销（Python 循环、小张量调度）就有 1.8 ms，它不随 token 数变化。
@@ -3771,9 +5610,41 @@ B: 量化基座 + 高精度 adapter   acc=100%
 
 实现上有个坑：cache 必须**预分配**。我第一版用 `torch.cat` 每步拼接，结果每步都要重新分配并复制整段历史，长序列上这笔开销吃掉了 cache 省下的全部收益。改成一次性开 `(B, kv头, max_seq, head_dim)` 的 buffer、每步往里写，prefill 从 3.76 ms 降到 1.2 ms。
 
+```python
+# TinyGPT.step：第一次调用按 max_seq 一次开满，后面只写不分配
+cap = self.cfg.max_seq
+cache = [
+    (torch.zeros(B, self.cfg.n_kv_heads, cap, self.cfg.head_dim),
+     torch.zeros(B, self.cfg.n_kv_heads, cap, self.cfg.head_dim))
+    for _ in self.blocks
+]
+
+# Attention.forward_cached：新 token 写到 pos，再把 [0:pos+T] 当历史读
+k_buf[:, :, pos:pos + T] = k
+v_buf[:, :, pos:pos + T] = v
+k_all = k_buf[:, :, :pos + T]
+```
+
 还有一个更阴的坑：**buffer 大小算错时输出会静默漂移**。我第一次跑，naive 和 cached 的输出不一致，但代码不报错。修好之后才敢相信那个 `输出一致: True`。自研推理代码，这个断言比任何 benchmark 都值钱。
 
 **（2）batch：工作量涨 16 倍，耗时只涨 27%**
+
+做法就是把 `prompt_ids` 复制成 `batch` 行，每一步让 batch 条序列各吐出 1 个 token：`gen_batch()` 相比 `gen_cached` 只改了三行（`idx` 多一维、输出取整行）。
+
+```python
+@torch.no_grad()
+def gen_batch(model, prompt_ids, n_new: int, batch: int):
+    """同长度请求凑成一批一起解码：每步一次 forward 推进 batch 条序列。"""
+    idx = torch.tensor([prompt_ids] * batch, dtype=torch.long)
+    logits, kv = model.step(idx)                              # prefill batch 条
+    cur = logits[:, -1].argmax(-1, keepdim=True)              # 每条各取下一个 token
+    pos = len(prompt_ids)
+    for _ in range(n_new - 1):
+        logits, kv = model.step(cur, cache=kv, pos_offset=pos)   # 下一步：batch 条一起
+        cur = logits[:, -1].argmax(-1, keepdim=True)
+        pos += 1
+    return cur[:, 0].tolist()
+```
 
 | batch | 整批耗时 | 总 token | tokens/s | 吞吐倍数 |
 | --- | --- | --- | --- | --- |
@@ -3799,6 +5670,25 @@ B: 量化基座 + 高精度 adapter   acc=100%
 少跑 40%
 ```
 
+这是纯调度模拟，不跑模型，只数「解码步数」：
+
+```python
+def sim_schedule(lengths: list[int], max_batch: int, continuous: bool) -> tuple[int, int]:
+    steps = 0
+    if not continuous:                                   # 静态批
+        for i in range(0, len(lengths), max_batch):
+            steps += max(lengths[i:i + max_batch])        # 整批等最慢的那条
+        return steps, 0
+    queue, running = list(lengths), []                   # 连续批
+    while queue or running:
+        while len(running) < max_batch and queue:
+            running.append(queue.pop(0))                  # 缺口立刻补位
+        running = [r - 1 for r in running]
+        steps += 1
+        running = [r for r in running if r > 0]           # 完成的让出槽位
+    return steps, 0
+```
+
 静态批的空转来自"最慢的那条"：4 和 48 放一批，短的那条空等 44 步。
 
 连续批的空转接近 0，但它有个前提：请求长度不一，KV cache 就无法拼成一个连续张量。**PagedAttention 干的就是这件事**——把 KV cache 切成固定大小的块，按块索引。这是 vLLM 的核心创新，也是它吞吐能干翻原生 HF 一个数量级的原因。
@@ -3807,6 +5697,14 @@ B: 量化基座 + 高精度 adapter   acc=100%
 
 ```
 KV 字节数 = 2(K,V) × 层数 × batch × 序列长度 × kv头数 × head_dim × 每元素字节数
+```
+
+表格就是这个式子的直接求值：
+
+```python
+def cache_bytes(self, n_layers: int, batch: int = 1, seq: int = 0) -> int:
+    """2(K,V) × 层数 × batch × seq × kv头 × head_dim × 2字节(fp16)。"""
+    return 2 * n_layers * batch * seq * self.cfg.n_kv_heads * self.cfg.head_dim * 2
 ```
 
 | 配置 | KV cache |
@@ -3856,7 +5754,7 @@ def do_POST(self):
 client = LlamaClient(base_url="http://127.0.0.1:8000/v1", model="tiny-gpt-local")
 ```
 
-自信来源于这个协议足够简单：一个 POST、一个 JSON、流式就是 SSE 加三条规定（第 9 课 9.6 节）。自己实现一遍，你就再也不会被"为什么接不上"卡住。
+自信来源于这个协议足够简单：一个 POST、一个 JSON、流式就是 SSE 加三条规定（第 9 课 9.8 节）。自己实现一遍，你就再也不会被"为什么接不上"卡住。
 
 
 ### 10.8 本课新增的坑
@@ -4010,7 +5908,28 @@ class UTCDateTime(TypeDecorator[datetime]):
 
 这是全课最重要的一条约定。ORM 对象是"活的"：属性绑定在一个还开着的 `Session` 上，`commit()` 之后所有属性被标记过期，下次访问要回库刷。Session 一关，它就变成尸体。
 
-`detached_demo.py` 的四行输出：
+`detached_demo.py` 把这条行为固定成了两个函数——只差最后读的是 `title` 还是 `id`：
+
+```python
+def case_detached(sf):
+    with sf() as s:
+        row = s.get(TaskRow, 1)
+        s.commit()                  # expire_on_commit=True → 所有属性标记为「过期」
+    # Session 已关，读 row.title 要回库刷新 → 回不去了
+    try:
+        return row.title
+    except Exception as exc:
+        return f"访问属性失败：{type(exc).__name__}"     # DetachedInstanceError
+
+def case_id_only(sf):
+    with sf() as s:
+        row = s.get(TaskRow, 1)
+        s.commit()
+        pk = row.id                 # 主键就在对象里，不触发回库
+    return f"id={pk} 仍可访问（主键不触发回库）"
+```
+
+四行输出：
 
 ```
 1) 访问属性失败：DetachedInstanceError
@@ -4021,7 +5940,20 @@ class UTCDateTime(TypeDecorator[datetime]):
 
 第 2 行是容易骗人的地方：过期之后 `id` 还能读，因为它就在对象里，不需要回库。于是你在调试时 `print(row.id)` 一切正常，切到 `print(row.title)` 就炸——**同一个对象，有的字段能读有的不能**。
 
-所以 `TaskRow.to_domain()` 在 Session 活着的时候就把值抄进 frozen dataclass。付出的代价是每条记录多构造一个对象（实测可忽略），换来的是：
+所以 `TaskRow.to_domain()` 在 Session 活着的时候就把值抄进 frozen dataclass：
+
+```python
+class TaskRow(Base):
+    # ...（11.1 的映射列，此处略）
+    def to_domain(self) -> Task:
+        """出库：ORM 对象在这里变成纯 dataclass，之后与 Session 再无关系。"""
+        return Task(
+            id=self.id, title=self.title, status=self.status,
+            priority=self.priority, due=self.due, created_at=self.created_at,
+        )
+```
+
+付出的代价是每条记录多构造一个对象（实测可忽略），换来的是：
 
 - `Task` 出库之后随便传、随便缓存、随便跨线程，不会突然失效；
 - `service.py` 里的 `dataclasses.replace(task, status=new)` 能正常工作——它只认 dataclass；
@@ -4045,6 +5977,41 @@ class UTCDateTime(TypeDecorator[datetime]):
 | G | status 写非法值（加 CHECK 前 / 后） | 1 行没报错 → `IntegrityError` 0 行 |
 
 **case D 和 E 是这一节的核**。仓储每个方法自己开一个事务，是为了让单条操作简单、异常边界清晰；但一旦一个业务动作要改多行，"每次调用一个事务"就等于**没有事务**。批量导入 10000 条中途失败，你会得到半截数据，而且没有任何回滚点。
+
+```python
+# app/repo_sql.py：每个写方法各自一个事务——单条调用没问题，组合起来就没边界
+def add(self, task: Task) -> Task:
+    with self._sf.begin() as s:            # 出块即 commit，异常自动 rollback
+        row = TaskRow.from_domain(task)
+        s.add(row)
+        s.flush()
+        return row.to_domain()
+```
+
+```python
+# tx_demo.py：D 逐条调用 repo.add，第 3 条失败
+good = datetime.now(UTC)
+bad = datetime(2026, 1, 1)                 # naive 时间：被 UTCDateTime 拒绝
+for i, ts in enumerate([good, good, bad]):
+    try:
+        repo.add(Task(id=0, title=f"import-{i}", created_at=ts))
+        ok += 1
+    except (ValueError, StatementError) as exc:
+        fail += 1                          # 前 2 条已经各自 commit，回不去了
+```
+
+```python
+# tx_demo.py：E 同一个事务包住 3 条，第 3 条失败 → 全部回滚
+try:
+    with sf.begin() as s:
+        for i, ts in enumerate([good, good, bad]):
+            s.add(TaskRow(title=f"bulk-{i}", status="todo", created_at=ts))
+            s.flush()
+except (ValueError, StatementError):
+    pass                                   # 之前 flush 的 2 条一起回滚
+```
+
+同一个对比只差"事务边界放在 repo 里还是一次业务动作里"，结果 2 行 vs 0 行。
 
 case C 更阴：`commit` 之后的任何异常都回不去。所以"先提交、再通知下游"这个顺序本身就是错的，正确顺序是"通知下游失败就回滚"或者"用 outbox 表"。
 
@@ -4162,6 +6129,66 @@ batch 模式的实质是"建一张新表 → 复制数据 → 换名 → 重建�
 | --- | --- | --- | --- |
 | 每条一个事务 | 34 647.8 ms | 37 773.3 ms | **1.09x（更慢）** |
 | 单事务 executemany | 24.3 ms | 23.7 ms | 0.97x（持平） |
+
+两组对照的写法（逐条提交 vs 单事务批量）：
+
+```python
+# async_cost.py：同步侧——直接复用第 11 课的仓储，每条 add 各自一个事务
+def bench_sync(db: Path, n: int) -> float:
+    engine = make_engine(f"sqlite:///{db.as_posix()}")
+    prepare_schema(engine, reset=True)
+    repo = SqlTaskRepo(make_session_factory(engine))
+    t0 = time.perf_counter()
+    for i in range(n):
+        repo.add(Task(id=0, title=f"t{i}"))
+    dt = (time.perf_counter() - t0) * 1000
+    engine.dispose()
+    return dt
+```
+
+```python
+# async_cost.py：异步侧——同样每条都 commit，行为对齐
+async def bench_async(db: Path, n: int) -> float:
+    conn = await aiosqlite.connect(db.as_posix())
+    await conn.execute(
+        "CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY, title TEXT NOT NULL)"
+    )
+    await conn.commit()
+    t0 = time.perf_counter()
+    for i in range(n):
+        await conn.execute("INSERT INTO tasks (title) VALUES (?)", (f"t{i}",))
+        await conn.commit()          # 每条都提交：和上面 repo.add 各自一个事务对齐
+    dt = (time.perf_counter() - t0) * 1000
+    await conn.close()
+    return dt
+```
+
+```python
+# async_cost.py：单事务批量——同步用 executemany，异步也 executemany 只 commit 一次
+def bench_sync_batched(db: Path, n: int) -> float:
+    with sqlite3.connect(db.as_posix()) as c:
+        c.execute("CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY, title TEXT)")
+        t0 = time.perf_counter()
+        c.executemany("INSERT INTO tasks (title) VALUES (?)", [(f"t{i}",) for i in range(n)])
+        c.commit()
+        dt = (time.perf_counter() - t0) * 1000
+    return dt
+
+
+async def bench_async_batched(db: Path, n: int) -> float:
+    conn = await aiosqlite.connect(db.as_posix())
+    await conn.execute(
+        "CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY, title TEXT NOT NULL)"
+    )
+    t0 = time.perf_counter()
+    await conn.executemany(
+        "INSERT INTO tasks (title) VALUES (?)", [(f"t{i}",) for i in range(n)]
+    )
+    await conn.commit()              # 一个事务
+    dt = (time.perf_counter() - t0) * 1000
+    await conn.close()
+    return dt
+```
 
 逐条提交是 1.09 倍**更慢**。原因很实在：`aiosqlite` 的本质是"把同步 `sqlite3` 调用丢进一个线程池"，多了一次跨线程调度，而 SQLite 的 IO 和你的代码运行在**同一台机器**上，根本没有"等"的机会。
 
@@ -4336,7 +6363,41 @@ r.set("b", "v", ex=60) # 一条命令，没有窗口
 
 #### 缓存到底能快多少
 
-一个 20ms 的回源（模拟数据库查询）配 fakeredis：
+一个 20ms 的回源（模拟数据库查询）配 fakeredis，核心就是一个 `get_or_load`：
+
+```python
+# cache_layer.py：命中就读 JSON，未命中就回源，回填时一并带上过期时间
+class Cache:
+    def get(self, key: str) -> Any | None:
+        raw = self.r.get(key)
+        if raw is None:
+            self.misses += 1
+            return None
+        self.hits += 1
+        return json.loads(raw)
+
+    def set(self, key: str, value: Any) -> None:
+        self.r.set(key, json.dumps(value, ensure_ascii=False), ex=self.ttl)
+
+    def get_or_load(self, key: str, loader: Callable[[], Any]) -> tuple[Any, str]:
+        hit = self.get(key)
+        if hit is not None:
+            return hit, "hit"
+        value = loader()
+        self.set(key, value)
+        return value, "miss"
+```
+
+计时就是冷、热各调一次：
+
+```python
+c = Cache(make_redis())
+t0 = time.perf_counter()
+_, tag1 = c.get_or_load("task:1", lambda: slow_source("task:1"))
+t1 = time.perf_counter()
+_, tag2 = c.get_or_load("task:1", lambda: slow_source("task:1"))
+t2 = time.perf_counter()
+```
 
 ```
 第一次 miss   38.20 ms
@@ -4380,6 +6441,34 @@ SETNX    回源 1 次，等缓存 49 个，直接命中 0 个，超时 0 个，2
 - **等锁必须带超时**：等不到就自己回源或返回降级值，不能死等；
 - **释放锁必须放 `finally`**：否则异常路径漏放，等于没有 TTL 的情况下永久锁。
 
+三条都体现在这个 `worker` 里（`stampede.py`）：
+
+```python
+# stampede.py：50 个线程同时撞上过期，只有一个能拿到锁去回源
+def worker() -> None:
+    barrier.wait()                                    # 让 50 个线程尽量同时出发
+    if cache.get("hot") is not None:
+        calls["hit"] += 1
+        return
+    if r.set("lock:hot", "1", nx=True, ex=LOCK_TTL):  # SET NX EX：我是那一个
+        calls["leader"] += 1
+        try:
+            value = slow_source("hot")
+            time.sleep(SOURCE_COST)
+            cache.set("hot", value)
+        finally:
+            r.delete("lock:hot")                      # 一定要 finally 释放
+        calls["loaded"] += 1
+        return
+    deadline = time.perf_counter() + LOCK_TTL         # 没拿到锁：等缓存被填好
+    while time.perf_counter() < deadline:             # 带超时，别死等
+        if cache.get("hot") is not None:
+            calls["waited"] += 1
+            return
+        time.sleep(0.001)
+    calls["timeout"] += 1                             # 等不到：自己回源或降级
+```
+
 进阶版是**逻辑过期**：value 里存 `{"data": ..., "expire_at": ...}`，Redis 层面不设 TTL，读到过期数据时**先返回旧值**，同时异步刷新。这样用户永远不会等回源，代价是可能拿到稍旧的数据。新浪微博当年就是用这招扛热搜的。
 
 ---
@@ -4401,6 +6490,35 @@ C 延迟双删             库=v2 缓存=v2  → 一致
 2. 读线程此时 miss，开始回源，**读到的是旧值 v1**；
 3. 写线程写库成 v2；
 4. 读线程把 v1 **回填**进缓存。
+
+`consistency.py` 里不是靠概率复现，而是用三个 `Event` 把上面四步钉在固定顺序上：
+
+```python
+# consistency.py：用 Event 把 A 方案的交错钉死，不靠运气
+def scheme_a_delete_then_write() -> tuple[str, str]:
+    r = fakeredis.FakeRedis()
+    db = DB()                                  # DB.read/write 各 sleep 5ms
+    r.set("k", db.value)                       # 初始缓存 = v1
+    reader_got_old, reader_may_fill = threading.Event(), threading.Event()
+
+    def reader() -> None:
+        r.delete("k")
+        old = db.read()                        # ← 在写库之前读到旧值 v1
+        reader_got_old.set()
+        reader_may_fill.wait(1)                # 停在这里，等写线程先干完
+        r.set("k", old)                        # 回填旧值 → 脏就脏在这一步
+
+    def writer() -> None:
+        reader_got_old.wait(1)
+        r.delete("k")                          # 先删
+        db.write("v2")                         # 再写库
+        reader_may_fill.set()                  # 放行读线程回填
+
+    t1 = threading.Thread(target=reader)
+    t2 = threading.Thread(target=writer)
+    t1.start(); t2.start(); t1.join(); t2.join()
+    return db.value, r.get("k").decode()
+```
 
 结果：库里 v2，缓存 v1，而且这个脏值会一直留到 TTL 到期。
 
@@ -5487,15 +7605,15 @@ LIMIT = 90
 
 def check(v):
     match v:
-        case LIMIT:          # 想比较 LIMIT 常量
-            return "hit"
-        case _:
-            return "miss"
+        case 1:
+            return "one"
+        case LIMIT:          # 不是比较 LIMIT 常量，而是捕获：把 5 绑给了 LIMIT
+            return f"抓到 {LIMIT}"
 
-check(5)   # → 'hit'，5 被判成"命中"
+print(check(5))   # → '抓到 5'：5 也被判成"命中"
 ```
 
-放在中间会直接编译失败：
+把它放到别的分支前面会直接编译失败（后面的分支永远走不到）：
 
 ```
 SyntaxError: name capture 'LIMIT' makes remaining patterns unreachable
@@ -6687,7 +8805,7 @@ if tp:
 
 ## 附录 B　代码索引
 
-所有代码在 `D:\WorkBuddy\spaces\2026_11_27_10-15-24\` 下，共 13 个可运行单元、约 9300 行（不含讲义本身与构建脚本）。
+所有代码在 `D:\WorkBuddy\spaces\2026_11_27_10-15-24\` 下，13 课合计 **90 个 `.py` 文件、11034 行**（不含讲义本身、`build_html.py` 与生成物）。
 
 | 课 | 路径                       | 类型         | 运行方式                                     | 依赖                           |
 | - | ------------------------ | ---------- | ---------------------------------------- | ---------------------------- |
@@ -6695,11 +8813,11 @@ if tp:
 | 2 | `lesson2_functions.py`   | 单文件        | `python lesson2_functions.py`            | 无                            |
 | 3 | `lesson3_oop.py`         | 单文件        | `python lesson3_oop.py`                  | 无                            |
 | 4 | `lesson4_project/`       | src 布局项目   | `PYTHONPATH=src python -m shop.main`     | pytest / mypy（可选）            |
-| 5 | `lesson5_concurrency.py` | 单文件        | `python lesson5_concurrency.py`（约 20s）   | 无                            |
+| 5 | `lesson5_concurrency.py` 等 4 个脚本 | 单文件 ×4     | `python lesson5_concurrency.py`（约 55s）；其余见 5.0 | 无（5.7 需 fastapi / httpx）        |
 | 6 | `lesson6_project/`       | 包 + CLI    | `python -m logscan data/access.log -n 3` | 无                            |
 | 7 | `lesson7_api/`           | FastAPI 项目 | `uv run uvicorn app.main:app --reload`   | fastapi / uvicorn / pydantic |
 | 8 | `lesson8_crawler/`       | 工具集        | 见下方                                      | 无                            |
-| 9 | `lesson9_llm/`           | LLM 应用    | `python mechanics.py` / `python rag.py` / `python agent.py` | numpy / tiktoken / requests  |
+| 9 | `lesson9_llm/`           | LLM 应用    | `python mechanics.py` / `python rag.py` / `python agent.py` | numpy / tiktoken  |
 | 10 | `lesson10_finetune/`    | 微调与部署   | `python sft_lora.py`（约 6 分钟）           | **torch**（CPU 版即可）          |
 | 11 | `lesson11_db/`          | 数据层 + 迁移 | `python -m pytest -q` / `python migrate_demo.py` | **sqlalchemy / alembic / aiosqlite** |
 | 12 | `lesson12_cache/`       | 缓存 + 队列   | `python stampede.py` / `python queue_celery.py` | **fakeredis / celery / redis** |
@@ -7813,12 +9931,14 @@ async def with_gather():
     return await asyncio.gather(*(aboom(i) for i in range(4)), return_exceptions=True)
 
 async def with_tg():
+    msg = "没有异常"
     try:
         async with asyncio.TaskGroup() as tg:
             for i in range(4):
                 tg.create_task(aboom(i))
-    except* RuntimeError as eg:
-        return f"ExceptionGroup 捕获 {len(eg.exceptions)} 个"
+    except* RuntimeError as eg:                  # except* 里不能写 return/break/continue
+        msg = f"ExceptionGroup 捕获 {len(eg.exceptions)} 个"
+    return msg
 
 print(asyncio.run(with_gather()))
 print(asyncio.run(with_tg()))
